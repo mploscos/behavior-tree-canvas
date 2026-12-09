@@ -1,3 +1,4 @@
+/** @typedef {{parentId:null, position:BehaviorTreePoint}|{parentId:string, slot:number, insert:boolean, position:BehaviorTreePoint}} BehaviorTreeInsertion */
 /**
  * @typedef {'root'|'composite'|'decorator'|'action'|'condition'|'subtree'|'operation'|'unknown'} BehaviorTreeNodeCategory
  * @typedef {'idle'|'running'|'success'|'failure'|'skipped'|'halted'|'disabled'|'unknown'} BehaviorTreeNodeStatus
@@ -18,6 +19,7 @@
  * }} BehaviorTreePort
  * @typedef {BehaviorTreePort[] | {inputs?:BehaviorTreePort[], outputs?:BehaviorTreePort[]}} BehaviorTreePorts
  * @typedef {string | {id?:string, nodeId?:string, slot?:number, index?:number}} BehaviorTreeChildRef
+ * @typedef {{path?:string,label?:string,dynamic?:boolean,source?:string,openable?:boolean}} BehaviorTreeReference
  * @typedef {{
  *   id:string,
  *   type?:string,
@@ -27,8 +29,9 @@
  *   status?:BehaviorTreeNodeStatus|string,
  *   parentId?:string|null,
  *   children?:BehaviorTreeChildRef[],
+ *   explicitChildSlots?:boolean,
  *   position?:BehaviorTreePoint,
- *   reference?:{path:string,dynamic?:boolean},
+ *   reference?:BehaviorTreeReference,
  *   params?:Record<string, any>,
  *   ports?:BehaviorTreePorts,
  *   [key:string]:any
@@ -61,7 +64,7 @@
  * }} BehaviorTreeEdge
  * @typedef {{
  *   id?:string,
- *   rootId?:string,
+ *   rootId?:string|null,
  *   nodes?:BehaviorTreeNode[]|Record<string, BehaviorTreeNode>,
  *   edges?:BehaviorTreeEdge[],
  *   nodeTypes?:Record<string, BehaviorTreeNodeType>,
@@ -98,6 +101,7 @@
  *   horizontalGap?:number,
  *   verticalGap?:number,
  *   preservePositions?:boolean,
+ *   preferExistingPositions?:boolean,
  *   center?:boolean,
  *   existingPositions?:Map<string, BehaviorTreePoint>
  * }} BehaviorTreeLayoutOptions
@@ -184,6 +188,7 @@ export function normalizeBehaviorTree(tree, nodeTypes = {}) {
         linkChild(parentId, childId, slot, nodesById, childrenById, parentById, childEdges, diagnostics);
     }
 
+    const resolvedChildEdges = resolveChildSlots(nodesById, childrenById, parentById, childEdges, diagnostics);
     const rootId = resolveRootId(source.rootId, nodesById, parentById, diagnostics);
 
     if (rootId) {
@@ -198,7 +203,7 @@ export function normalizeBehaviorTree(tree, nodeTypes = {}) {
         nodesById,
         childrenById,
         parentById,
-        childEdges,
+        childEdges: resolvedChildEdges,
         dataEdges,
         portsByNodeId,
         portsById,
@@ -549,6 +554,61 @@ function normalizeSlot(value) {
     return Number.isInteger(slot) && slot >= 0 ? slot : undefined;
 }
 
+/** @param {BehaviorTreeNode} node */
+export function usesExplicitChildSlots(node) {
+    return node.explicitChildSlots === true || Array.isArray(node.children) &&
+        node.children.some(child => normalizeChildRef(child).slot !== undefined);
+}
+
+/** @param {Set<number> | Map<number, unknown>} occupied */
+export function firstFreeChildSlot(occupied) {
+    let slot = 0;
+    while (occupied.has(slot)) slot++;
+    return slot;
+}
+
+/**
+ * @param {Map<string, BehaviorTreeNode>} nodesById
+ * @param {Map<string, string[]>} childrenById
+ * @param {Map<string, string>} parentById
+ * @param {NormalizedBehaviorTreeChildEdge[]} edges
+ * @param {string[]} diagnostics
+ */
+function resolveChildSlots(nodesById, childrenById, parentById, edges, diagnostics) {
+    /** @type {Map<string, Map<number, string>>} */
+    const slotsByParent = new Map();
+    for (const [id, node] of nodesById) {
+        if (usesExplicitChildSlots(node)) slotsByParent.set(id, new Map());
+    }
+    if (!slotsByParent.size) return edges;
+
+    const implicit = [];
+    const duplicates = new Set();
+    for (const edge of edges) {
+        const slots = slotsByParent.get(edge.fromNodeId);
+        if (!slots) continue;
+        if (edge.slot === undefined) {
+            implicit.push(edge);
+        } else if (slots.has(edge.slot)) {
+            diagnostics.push(`Behavior tree node "${edge.fromNodeId}" has more than one child in slot ${edge.slot}`);
+            duplicates.add(edge);
+            parentById.delete(edge.toNodeId);
+        } else {
+            slots.set(edge.slot, edge.toNodeId);
+        }
+    }
+    for (const edge of implicit) {
+        const slots = slotsByParent.get(edge.fromNodeId);
+        edge.slot = firstFreeChildSlot(slots);
+        slots.set(edge.slot, edge.toNodeId);
+    }
+    for (const [id, slots] of slotsByParent) {
+        const children = [...slots].sort(([left], [right]) => left - right).map(([, childId]) => childId);
+        childrenById.set(id, children);
+    }
+    return edges.filter(edge => !duplicates.has(edge));
+}
+
 /**
  * @param {string} parentId
  * @param {string} childId
@@ -586,9 +646,9 @@ function linkChild(parentId, childId, slot, nodesById, childrenById, parentById,
     }
     childrenById.set(parentId, children);
     parentById.set(childId, parentId);
-    if (!childEdges.some(edge => edge.fromNodeId === parentId && edge.toNodeId === childId)) {
-        childEdges.push({ kind: "child", fromNodeId: parentId, toNodeId: childId, slot });
-    }
+    const stored = childEdges.find(edge => edge.fromNodeId === parentId && edge.toNodeId === childId);
+    if (!stored) childEdges.push({ kind: "child", fromNodeId: parentId, toNodeId: childId, slot });
+    else if (stored.slot === undefined && slot !== undefined && usesExplicitChildSlots(nodesById.get(parentId))) stored.slot = slot;
 }
 
 /**
@@ -852,13 +912,14 @@ function wouldCreateChildCycle(normalized, parentId, childId) {
 }
 
 /**
- * @param {string | undefined} configuredRootId
+ * @param {string | null | undefined} configuredRootId
  * @param {Map<string, BehaviorTreeNode>} nodesById
  * @param {Map<string, string>} parentById
  * @param {string[]} diagnostics
  * @returns {string}
  */
 function resolveRootId(configuredRootId, nodesById, parentById, diagnostics) {
+    if (configuredRootId === null) return "";
     const requested = String(configuredRootId || "");
     if (requested && nodesById.has(requested)) return requested;
     if (requested) diagnostics.push(`Behavior tree root "${requested}" was not found`);

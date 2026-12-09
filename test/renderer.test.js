@@ -73,6 +73,161 @@ test("activates a selected reference node through the public API", () => {
   assert.throws(() => viewer.activateNode("missing"), /Unknown node/);
 });
 
+test("presents a reference without changing the saved tree", () => {
+  const tree = { rootId: "sub", nodes: [
+    { id: "sub", type: "Call", params: { selector: "child" }, position: { x: 30, y: 80 } }
+  ] };
+  const reference = { dynamic: true, source: "Blackboard · childTree", openable: false };
+  const viewer = new BehaviorTreeCanvas({
+    target: {}, tree, presentTree: () => ({ nodeReferences: new Map([["sub", reference]]) })
+  });
+  let activation;
+  viewer.on("nodeactivate", event => { activation = event; });
+  viewer.render();
+  viewer.activateNode("sub");
+  assert.deepEqual(activation.reference, reference);
+  assert.deepEqual(viewer.getTree(), tree);
+});
+
+test("changes or clears the execution root without removing nodes and restores it through history", () => {
+  const viewer = new BehaviorTreeCanvas({
+    target: {},
+    tree: {
+      rootId: "root",
+      nodes: [{ id: "root", children: ["child"] }, { id: "child" }, { id: "branch" }, { id: "value", type: "Value" }],
+      nodeTypes: { Value: { category: "operation" } }
+    }
+  });
+  const events = [];
+  viewer.on("treechange", ({ tree, reason }) => events.push([reason, tree.rootId]));
+  assert.equal(viewer.setRoot("child"), false);
+  assert.equal(viewer.setRoot("value"), false);
+  assert.equal(viewer.canUndo(), false);
+  assert.equal(viewer.setRoot("branch"), true);
+  assert.equal(viewer.setRoot(null), true);
+  assert.equal(viewer.getTree().nodes.length, 4);
+  assert.equal(viewer.linkChild("child", "branch"), true);
+  assert.equal(viewer.undo(), true);
+  assert.equal(viewer.undo(), true);
+  assert.equal(viewer.getTree().rootId, "branch");
+  assert.equal(viewer.redo(), true);
+  assert.equal(viewer.getTree().rootId, null);
+  assert.deepEqual(events, [
+    ["set-root", "branch"], ["set-root", null], ["link-child", null],
+    ["undo", null], ["undo", "branch"], ["redo", null]
+  ]);
+});
+
+test("inserts a referenced child before a step and undoes the entire insertion", () => {
+  const tree = { rootId: "root", nodes: [
+    { id: "root", type: "Sequence", explicitChildSlots: true, children: [{ nodeId: "first", slot: 0 }, { nodeId: "existing", slot: 1 }] },
+    { id: "first", type: "Action" },
+    { id: "existing", type: "Action" }
+  ] };
+  const viewer = new BehaviorTreeCanvas({
+    target: {}, tree, nodeTypes: { Reference: { category: "subtree", maxChildren: 0 } }
+  });
+  viewer.render();
+  const positions = viewer.getNodePositions();
+  const reference = { path: "published/child.tree" };
+  assert.ok(viewer.createChildNode("root", { id: "new", type: "Reference", reference }, 1, { insert: true }));
+  assert.deepEqual(viewer.getTree().nodes[0].children,
+    [{ nodeId: "first", slot: 0 }, { nodeId: "new", slot: 1 }, { nodeId: "existing", slot: 2 }]);
+  assert.deepEqual(viewer.getTree().nodes[3].reference, reference);
+  assert.deepEqual(viewer.getNodePositions().get("new"), positions.get("existing"));
+  assert.ok(viewer.getNodePositions().get("existing").x > positions.get("existing").x);
+  assert.ok(viewer.undo());
+  assert.deepEqual(viewer.getTree(), tree);
+  assert.deepEqual(viewer.getNodePositions(), positions);
+  assert.equal(viewer.canUndo(), false);
+});
+
+test("keeps occupied bounded branch slots and creates a root in one edit", () => {
+  const nodeTypes = { Branches: { category: "composite", maxChildren: 3 }, Reference: { category: "subtree" } };
+  const root = { id: "branches", type: "Branches", explicitChildSlots: true, children: [{ nodeId: "child", slot: 2 }] };
+  const viewer = new BehaviorTreeCanvas({ target: {}, nodeTypes,
+    tree: { rootId: root.id, nodes: [root, { id: "child", type: "Action" }] }
+  });
+  const reference = { id: "reference", type: "Reference" };
+  assert.equal(viewer.createChildNode(root.id, reference, 2, { insert: true }), null);
+  assert.equal(viewer.canUndo(), false);
+  assert.ok(viewer.createChildNode(root.id, reference, 0));
+  assert.deepEqual(viewer.getTree().nodes[0].children, [{ nodeId: "reference", slot: 0 }, { nodeId: "child", slot: 2 }]);
+
+  const tree = { rootId: null, nodes: [] };
+  const empty = new BehaviorTreeCanvas({ target: {}, nodeTypes, tree });
+  assert.ok(empty.createNode(reference, { asRoot: true }));
+  assert.equal(empty.getTree().rootId, reference.id);
+  assert.ok(empty.undo());
+  assert.deepEqual(empty.getTree(), tree);
+  assert.equal(empty.canUndo(), false);
+});
+
+test("arranging records the resulting positions and allows undo", () => {
+  const viewer = new BehaviorTreeCanvas({
+    target: {},
+    tree: {
+      rootId: "root",
+      nodes: [
+        { id: "root", children: ["child"], position: { x: 10, y: 30 } },
+        { id: "child", position: { x: 1500, y: 900 } }
+      ]
+    }
+  });
+  viewer.render();
+  const before = viewer.getNodePositions();
+  const events = [];
+  viewer.on("treechange", ({ reason }) => events.push(reason));
+  viewer.arrange();
+  const arranged = viewer.getNodePositions();
+  assert.notDeepEqual(arranged, before);
+  assert.deepEqual(viewer.getTree().nodes[1].position, arranged.get("child"));
+  viewer.arrange();
+  assert.deepEqual(events, ["arrange"]);
+  assert.equal(viewer.undo(), true);
+  assert.deepEqual(viewer.getNodePositions(), before);
+  assert.equal(viewer.redo(), true);
+  assert.deepEqual(viewer.getNodePositions(), arranged);
+});
+
+test("converts viewport client coordinates to the canvas layout coordinates", () => {
+  const viewer = new BehaviorTreeCanvas({
+    target: {},
+    tree: { rootId: "root", nodes: [{ id: "root", position: { x: 75, y: 30 } }] }
+  });
+  viewer.render();
+  viewer.app = {
+    screen: { width: 800, height: 600 },
+    canvas: { getBoundingClientRect: () => ({ left: 140, top: 100 }) }
+  };
+  viewer.fit();
+  assert.deepEqual(viewer.screenToWorld({ x: 540, y: 400 }), { x: 75, y: 30 });
+});
+
+test("transfers a viewport between surfaces of different sizes", async () => {
+  const tree = { rootId: "root", nodes: [{ id: "root" }] };
+  const makeViewer = (width, height) => {
+    const viewer = new BehaviorTreeCanvas({ target: {}, tree });
+    viewer.render();
+    viewer.app = { screen: { width, height }, canvas: { getBoundingClientRect: () => ({ left: 10, top: 20 }) } };
+    return viewer;
+  };
+  const preview = makeViewer(800, 600);
+  const editor = makeViewer(460, 710);
+  const viewport = { center: { x: 120, y: -70 }, scale: 1.25 };
+  preview.setViewport(viewport);
+  editor.setViewport(preview.getViewport());
+  await Promise.resolve();
+  assert.deepEqual(editor.getViewport(), viewport);
+  assert.deepEqual(editor.screenToWorld({ x: 240, y: 375 }), viewport.center);
+  const positions = new Map([["root", { x: 330, y: 205 }]]);
+  const layout = new BehaviorTreeCanvas({ target: {}, tree });
+  layout.loadTree(tree, { positions });
+  assert.deepEqual(layout.getNodePositions(), positions);
+  assert.deepEqual(layout.getTree(), tree);
+  assert.throws(() => editor.setViewport({ center: { x: 0, y: 0 }, scale: 0 }), /viewport.scale/);
+});
+
 test("public APIs reject invalid input instead of applying silent defaults", () => {
   assert.throws(() => new BehaviorTreeCanvas(), /options/);
   assert.throws(() => new BehaviorTreeCanvas({ target: {}, tree: null }), /tree/);
@@ -173,6 +328,83 @@ test("creates, links, reparents and reorders execution children", () => {
   assert.deepEqual(viewer.getTree().nodes.find(node => node.id === "root").children, ["right", "left"]);
 });
 
+test("reordering by sibling slot moves the branch and restores its layout on undo and redo", () => {
+  const tree = { rootId: "root", nodes: [
+    { id: "root", children: ["first", "branch", "last"], position: { x: 0, y: 0 } },
+    { id: "first", position: { x: -250, y: 120 } },
+    { id: "branch", children: ["detail"], position: { x: 0, y: 95 } },
+    { id: "detail", position: { x: 10, y: 230 } },
+    { id: "last", position: { x: 250, y: 80 } },
+    { id: "data", category: "operation", position: { x: 360, y: 10 } }
+  ] };
+  const viewer = new BehaviorTreeCanvas({ target: {}, reorderChildren: true, tree });
+  viewer.render();
+  const before = viewer.getNodePositions();
+  const initialOrder = viewer.getTree().nodes[0].children;
+  assert.equal(viewer.moveChild("root", "branch", 1), false);
+  assert.equal(viewer.canUndo(), false);
+  assert.equal(viewer.moveChild("root", "branch", 0), true);
+  const after = viewer.getNodePositions();
+  assert.deepEqual(viewer.getTree().nodes[0].children, ["branch", "first", "last"]);
+  assert.deepEqual(viewer.getSelectedNodeIds(), ["branch"]);
+  assert.deepEqual(after.get("branch"), before.get("first"));
+  assert.deepEqual(after.get("first"), before.get("branch"));
+  assert.deepEqual(after.get("detail"), { x: -240, y: 255 });
+  for (const id of ["root", "last", "data"]) assert.deepEqual(after.get(id), before.get(id));
+  assert.equal(viewer.undo(), true);
+  assert.deepEqual(viewer.getTree().nodes[0].children, initialOrder);
+  assert.deepEqual(viewer.getNodePositions(), before);
+  assert.equal(viewer.canUndo(), false);
+  assert.equal(viewer.redo(), true);
+  assert.deepEqual(viewer.getNodePositions(), after);
+});
+
+test("fills and reorders sparse execution slots without displacing their holes", () => {
+  const tree = { rootId: "root", nodeTypes: {
+    Sequence: { category: "composite", maxChildren: 5 },
+    Action: { category: "action", maxChildren: 0 }
+  }, nodes: [
+    { id: "root", type: "Sequence", children: [{ nodeId: "last", slot: 4 }, { nodeId: "first", slot: 0 }] },
+    { id: "first", type: "Action" }, { id: "last", type: "Action" }, { id: "extra", type: "Action" }
+  ] };
+  const viewer = new BehaviorTreeCanvas({ target: {}, reorderChildren: true, tree });
+  const children = () => viewer.getTree().nodes[0].children;
+  assert.equal(viewer.moveChild("root", "last", 0), true);
+  assert.deepEqual(children(), [{ nodeId: "last", slot: 0 }, { nodeId: "first", slot: 4 }]);
+  assert.equal(viewer.undo(), true);
+  assert.deepEqual(children(), tree.nodes[0].children);
+  assert.equal(viewer.redo(), true);
+  assert.equal(viewer.linkChild("root", "extra", 4), false);
+  assert.equal(viewer.linkChild("root", "extra", 5), false);
+  assert.equal(viewer.linkChild("root", "extra"), true);
+  assert.equal(viewer.createChildNode("root", { id: "third", type: "Action" }, 1), null);
+  assert.ok(viewer.createChildNode("root", { id: "third", type: "Action" }, 3));
+  assert.deepEqual(children(), [
+    { nodeId: "last", slot: 0 }, { nodeId: "extra", slot: 1 },
+    { nodeId: "third", slot: 3 }, { nodeId: "first", slot: 4 }
+  ]);
+});
+
+test("keeps slots stable when removing mixed links or moving them to a new parent", () => {
+  const viewer = new BehaviorTreeCanvas({ target: {}, tree: { rootId: "root", nodes: [
+    { id: "root", children: ["branch", "target"] },
+    { id: "branch", children: [{ nodeId: "a", slot: 2 }, "b", "c"] },
+    { id: "target", explicitChildSlots: true },
+    { id: "a" }, { id: "b" }, { id: "c" }
+  ] } });
+  viewer.render();
+  const children = id => viewer.getTree().nodes.find(node => node.id === id).children;
+  assert.equal(viewer.unlinkChild("branch", "b"), true);
+  assert.deepEqual(children("branch"), [{ nodeId: "a", slot: 2 }, { nodeId: "c", slot: 1 }]);
+  assert.equal(viewer.reparentChild("target", "a", 3), true);
+  assert.deepEqual(children("target"), [{ nodeId: "a", slot: 3 }]);
+  assert.equal(viewer.reparentChild("target", "c", 3), false);
+  assert.deepEqual(children("branch"), [{ nodeId: "c", slot: 1 }]);
+  assert.equal(viewer.deleteNode("a"), true);
+  assert.equal(viewer.linkChild("target", "b", 4), true);
+  assert.deepEqual(children("target"), [{ nodeId: "b", slot: 4 }]);
+});
+
 test("connects compatible data ports, prevents duplicates and supports undo", () => {
   const viewer = new BehaviorTreeCanvas({
     target: {},
@@ -248,4 +480,24 @@ test("accepts runtime execution flow updates independently from tree data", () =
   viewer.clearExecutionFlow();
 
   assert.equal(viewer.toJSON(0), before);
+});
+
+test("hiding a selected node keeps it undoable and out of keyboard deletion", () => {
+    const viewer = new BehaviorTreeCanvas({
+        target: {},
+        tree: {rootId: "root", nodes: [{id: "root"}, {id: "reader", position: {x: 340, y: 120}}]}
+    });
+    viewer.render();
+    viewer.selectNode("reader");
+    viewer.presentTree = () => ({hiddenNodes: new Set(["reader"])});
+    viewer.render();
+    assert.deepEqual(viewer.getSelectedNodeIds(), []);
+    assert.equal(viewer.deleteSelection(), false);
+    assert.deepEqual([...viewer.getNodePositions().keys()], ["root"]);
+    viewer.updateNode("root", {label: "Edited"});
+    assert.equal(viewer.undo(), true);
+    viewer.presentTree = undefined;
+    viewer.render();
+    assert.deepEqual(viewer.getNodePositions().get("reader"), {x: 340, y: 120});
+    assert.equal(viewer.getTree().nodes.length, 2);
 });

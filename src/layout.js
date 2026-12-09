@@ -27,6 +27,15 @@ export function layoutBehaviorTree(normalized, options = {}) {
     const visiting = new Set();
     let hasPreservedPosition = false;
 
+    /** @param {BehaviorTreeNode} node */
+    const savedPosition = node => {
+        if (!preservePositions || !node) return;
+        const existing = existingPositions.get(node.id);
+        const point = options.preferExistingPositions ? existing || node.position : node.position || existing;
+        if (point) hasPreservedPosition = true;
+        return point;
+    };
+
     /** @param {string} id @returns {number} */
     const measure = (id) => {
         if (visiting.has(id)) return nodeWidth;
@@ -58,15 +67,8 @@ export function layoutBehaviorTree(normalized, options = {}) {
             x: left + (width / 2),
             y: depth * (nodeHeight + verticalGap)
         };
-        const node = normalized.nodesById.get(id);
-        const configured = node?.position;
-        const existing = existingPositions.get(id);
-        if (preservePositions && (configured || existing)) {
-            hasPreservedPosition = true;
-            positions.set(id, { ...(configured || existing) });
-        } else {
-            positions.set(id, fallback);
-        }
+        const point = savedPosition(normalized.nodesById.get(id));
+        positions.set(id, point ? { ...point } : fallback);
 
         const children = normalized.childrenById.get(id) || [];
         let childrenWidth = 0;
@@ -93,9 +95,7 @@ export function layoutBehaviorTree(normalized, options = {}) {
         nodeHeight,
         horizontalGap,
         verticalGap,
-        preservePositions,
-        existingPositions,
-        onPreservedPosition: () => { hasPreservedPosition = true; }
+        savedPosition
     });
     const shouldCenter = options.center ?? !hasPreservedPosition;
     if (shouldCenter) centerLayout(positions);
@@ -103,9 +103,42 @@ export function layoutBehaviorTree(normalized, options = {}) {
 }
 
 /**
+ * Put the reordered execution branches in the existing sibling slots.
+ * Detached data nodes and the positions within each branch stay in place relative
+ * to their own anchors.
+ *
+ * @param {Map<string, BehaviorTreePoint>} positions
+ * @param {Map<string, string[]>} childrenById
+ * @param {string[]} previousOrder @param {string[]} order
+ */
+export function reorderBranchPositions(positions, childrenById, previousOrder, order) {
+    const next = new Map(positions);
+    for (const [index, id] of order.entries()) {
+        const slot = previousOrder[index];
+        if (id === slot) continue;
+        const from = positions.get(id);
+        const to = positions.get(slot);
+        if (!from || !to) continue;
+
+        const dx = to.x - from.x;
+        const dy = to.y - from.y;
+        const branch = [id];
+        const visited = new Set();
+        for (const nodeId of branch) {
+            if (visited.has(nodeId)) continue;
+            visited.add(nodeId);
+            const point = positions.get(nodeId);
+            if (point) next.set(nodeId, { x: point.x + dx, y: point.y + dy });
+            branch.push(...(childrenById.get(nodeId) || []));
+        }
+    }
+    return next;
+}
+
+/**
  * @param {NormalizedBehaviorTree} normalized
  * @param {Map<string, BehaviorTreePoint>} positions
- * @param {Required<Pick<BehaviorTreeLayoutOptions, 'nodeWidth'|'nodeHeight'|'horizontalGap'|'verticalGap'>> & {preservePositions:boolean, existingPositions:Map<string, BehaviorTreePoint>, onPreservedPosition?:() => void}} options
+ * @param {Required<Pick<BehaviorTreeLayoutOptions, 'nodeWidth'|'nodeHeight'|'horizontalGap'|'verticalGap'>> & {savedPosition:(node:BehaviorTreeNode) => BehaviorTreePoint|undefined}} options
  */
 function placeDetachedNodes(normalized, positions, options) {
     const detached = normalized.nodes.filter(node => !positions.has(node.id));
@@ -145,23 +178,15 @@ function placeDetachedNodes(normalized, positions, options) {
  * @param {number} x
  * @param {number} stepY
  * @param {Map<string, BehaviorTreePoint>} positions
- * @param {{preservePositions:boolean, existingPositions:Map<string, BehaviorTreePoint>, onPreservedPosition?:() => void}} options
+ * @param {{savedPosition:(node:BehaviorTreeNode) => BehaviorTreePoint|undefined}} options
  */
 function placeDetachedColumn(entries, x, stepY, positions, options) {
     entries.sort((a, b) => a.desiredY - b.desiredY);
     let nextY = Number.NEGATIVE_INFINITY;
     for (const entry of entries) {
-        const node = entry.node;
-        const configured = node.position;
-        const existing = options.existingPositions.get(node.id);
         const y = Math.max(entry.desiredY, Number.isFinite(nextY) ? nextY : entry.desiredY);
-        const fallback = { x, y };
-        if (options.preservePositions && (configured || existing)) {
-            options.onPreservedPosition?.();
-            positions.set(node.id, { ...(configured || existing) });
-        } else {
-            positions.set(node.id, fallback);
-        }
+        const point = options.savedPosition(entry.node);
+        positions.set(entry.node.id, point ? { ...point } : { x, y });
         nextY = y + stepY;
     }
 }

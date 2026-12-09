@@ -39,6 +39,22 @@ test("reports missing links and node type child limits", () => {
   assert.ok(normalized.diagnostics.some(line => line.includes("allows at most 1 children")));
 });
 
+test("orders sparse slots by position and rejects duplicate occupied slots", () => {
+  const tree = { rootId: "root", nodes: [
+    { id: "last", parentId: "root" },
+    { id: "root", children: [
+      { nodeId: "last", slot: 5 }, "implicit", { nodeId: "first", slot: 0 }, { nodeId: "duplicate", slot: 0 }
+    ] },
+    { id: "first" }, { id: "implicit" }, { id: "duplicate" }
+  ] };
+  const normalized = normalizeBehaviorTree(tree);
+  assert.deepEqual(normalized.childrenById.get("root"), ["first", "implicit", "last"]);
+  const slots = Object.fromEntries(normalized.childEdges.map(edge => [edge.toNodeId, edge.slot]));
+  assert.deepEqual(slots, { first: 0, implicit: 1, last: 5 });
+  assert.equal(normalized.parentById.has("duplicate"), false);
+  assert.ok(normalized.diagnostics.some(message => message.includes("more than one child in slot 0")));
+});
+
 test("computes a top-down layout", () => {
   const normalized = normalizeBehaviorTree({
     rootId: "root",

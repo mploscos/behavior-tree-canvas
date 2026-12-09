@@ -2,6 +2,9 @@ export type BehaviorTreeNodeCategory = 'root' | 'composite' | 'decorator' | 'act
 export type BehaviorTreeNodeStatus = 'idle' | 'running' | 'success' | 'failure' | 'skipped' | 'halted' | 'disabled' | 'unknown';
 export type BehaviorTreePortDirection = 'input' | 'output';
 export type BehaviorTreePoint = { x: number; y: number };
+export type BehaviorTreeViewport = { center: BehaviorTreePoint; scale: number };
+export type BehaviorTreeInsertion = { parentId: null; position: BehaviorTreePoint } |
+  { parentId: string; slot: number; insert: boolean; position: BehaviorTreePoint };
 export type BehaviorTreeColor = number | `#${string}`;
 
 export type BehaviorTreePort = {
@@ -30,6 +33,14 @@ export type BehaviorTreeChildRef = string | {
   index?: number;
 };
 
+export type BehaviorTreeReference = {
+  path?: string;
+  label?: string;
+  dynamic?: boolean;
+  source?: string;
+  openable?: boolean;
+};
+
 export type BehaviorTreeNode = {
   [key: string]: any;
   id: string;
@@ -40,8 +51,9 @@ export type BehaviorTreeNode = {
   status?: BehaviorTreeNodeStatus | string;
   parentId?: string | null;
   children?: BehaviorTreeChildRef[];
+  explicitChildSlots?: boolean;
   position?: BehaviorTreePoint;
-  reference?: { path: string; dynamic?: boolean };
+  reference?: BehaviorTreeReference;
   params?: Record<string, any>;
   ports?: BehaviorTreePorts;
 };
@@ -77,7 +89,7 @@ export type BehaviorTreeEdge = {
 export type BehaviorTreeModel = {
   [key: string]: any;
   id?: string;
-  rootId?: string;
+  rootId?: string | null;
   nodes?: BehaviorTreeNode[] | Record<string, BehaviorTreeNode>;
   edges?: BehaviorTreeEdge[];
   nodeTypes?: Record<string, BehaviorTreeNodeType>;
@@ -131,6 +143,7 @@ export type BehaviorTreeLayoutOptions = {
   horizontalGap?: number;
   verticalGap?: number;
   preservePositions?: boolean;
+  preferExistingPositions?: boolean;
   center?: boolean;
   existingPositions?: Map<string, BehaviorTreePoint>;
 };
@@ -188,7 +201,7 @@ export function areSameDataType(a?: string, b?: string): boolean;
 export type BehaviorTreeCanvasEvents = {
   selectionchange: { nodeId: string; node: BehaviorTreeNode | null; nodeIds?: string[]; nodes?: BehaviorTreeNode[]; edgeId?: string; edge?: BehaviorTreeEdge | null };
   nodeclick: { nodeId: string; node: BehaviorTreeNode };
-  nodeactivate: { nodeId: string; node: BehaviorTreeNode };
+  nodeactivate: { nodeId: string; node: BehaviorTreeNode; reference?: BehaviorTreeReference };
   edgeclick: { edgeId: string; edge: BehaviorTreeEdge };
   nodedrag: { nodeId: string; position: BehaviorTreePoint };
   nodesdrag: { nodeIds: string[]; positions: Record<string, BehaviorTreePoint> };
@@ -201,6 +214,7 @@ export type BehaviorTreeCanvasEvents = {
     screen: BehaviorTreePoint;
     suggestions: BehaviorTreeNodeTypeSuggestion[];
   };
+  portlabelclick: { port: NormalizedBehaviorTreePort; screen: BehaviorTreePoint; modified: boolean };
   portconnect: {
     edge: BehaviorTreeEdge;
     from: NormalizedBehaviorTreePort;
@@ -262,6 +276,7 @@ export type BehaviorTreeCanvasOptions = {
   backgroundAlpha?: number;
   resizeTo?: HTMLElement | Window | false;
   readonly?: boolean;
+  reorderChildren?: boolean;
   showGrid?: boolean;
   nodeWidth?: number;
   nodeHeight?: number;
@@ -270,6 +285,15 @@ export type BehaviorTreeCanvasOptions = {
   minZoom?: number;
   maxZoom?: number;
   historyLimit?: number;
+  initialViewport?: BehaviorTreeViewport | null;
+  initialPositions?: Map<string, BehaviorTreePoint> | null;
+  /** Filter the graph and override port and node references for presentation. */
+  presentTree?: ((tree: BehaviorTreeModel) => {
+    hiddenNodes?: Set<string>;
+    hiddenPorts?: Set<string>;
+    portLabels?: Map<string, string>;
+    nodeReferences?: Map<string, BehaviorTreeReference>;
+  }) | null;
   theme?: Record<string, any>;
 };
 
@@ -305,6 +329,7 @@ export function validateBehaviorTree(
 
 export class BehaviorTreeCanvas {
   constructor(options: BehaviorTreeCanvasOptions);
+  presentTree?: BehaviorTreeCanvasOptions["presentTree"];
   target: HTMLElement;
   tree: BehaviorTreeModel;
   nodeTypes: Record<string, BehaviorTreeNodeType>;
@@ -315,6 +340,7 @@ export class BehaviorTreeCanvas {
   backgroundAlpha: number;
   resizeTo: HTMLElement | Window | false;
   readonly: boolean;
+  reorderChildren: boolean;
   showGrid: boolean;
   nodeWidth: number;
   nodeHeight: number;
@@ -331,8 +357,14 @@ export class BehaviorTreeCanvas {
   off<K extends keyof BehaviorTreeCanvasEvents>(eventName: K, handler: (event: BehaviorTreeCanvasEvents[K]) => void): void;
   setTree(tree: BehaviorTreeModel): void;
   getTree(): BehaviorTreeModel;
+  getNodePositions(): Map<string, BehaviorTreePoint>;
+  getViewport(): BehaviorTreeViewport | null;
+  setViewport(viewport: BehaviorTreeViewport): void;
+  screenToWorld(point: BehaviorTreePoint): BehaviorTreePoint;
+  previewInsertion(typeId: string, screen: BehaviorTreePoint): BehaviorTreeInsertion | null;
+  clearInsertionPreview(): void;
   toJSON(space?: number): string;
-  loadTree(tree: BehaviorTreeModel, options?: { recordHistory?: boolean; clearHistory?: boolean; reason?: string }): BehaviorTreeModel;
+  loadTree(tree: BehaviorTreeModel, options?: { recordHistory?: boolean; clearHistory?: boolean; reason?: string; positions?: Map<string, BehaviorTreePoint> }): BehaviorTreeModel;
   loadJSON(input: string | BehaviorTreeModel, options?: { recordHistory?: boolean; clearHistory?: boolean; reason?: string }): BehaviorTreeModel;
   editTree(mutator: (tree: BehaviorTreeModel) => void, reason?: string): void;
   undo(): boolean;
@@ -359,8 +391,9 @@ export class BehaviorTreeCanvas {
   deleteNode(nodeId: string): boolean;
   updateNode(nodeId: string, patch: Partial<BehaviorTreeNode>): BehaviorTreeNode | null;
   updateNodeParams(nodeId: string, paramsPatch: Record<string, any>): BehaviorTreeNode | null;
-  createNode(node: BehaviorTreeNode): BehaviorTreeNode | null;
-  createChildNode(parentId: string, node: BehaviorTreeNode, slot?: number): BehaviorTreeNode | null;
+  createNode(node: BehaviorTreeNode, options?: { asRoot?: boolean }): BehaviorTreeNode | null;
+  setRoot(nodeId: string | null): boolean;
+  createChildNode(parentId: string, node: BehaviorTreeNode, slot?: number, options?: { insert?: boolean }): BehaviorTreeNode | null;
   linkChild(parentId: string, childId: string, slot?: number): boolean;
   reparentChild(parentId: string, childId: string, slot?: number): boolean;
   unlinkChild(parentId: string, childId: string): boolean;

@@ -14,6 +14,8 @@ import { DEFAULT_BEHAVIOR_TREE_THEME, normalizeCategory, normalizeStatus, toColo
 /**
  * @param {{
  *   node:BehaviorTreeNode,
+ *   reference?:import('./core.js').BehaviorTreeReference,
+ *   onOpenReference?:()=>void,
  *   type:BehaviorTreeNodeType,
  *   ports?:{inputs:NormalizedBehaviorTreePort[], outputs:NormalizedBehaviorTreePort[]},
  *   selectedNodeId:string,
@@ -26,6 +28,7 @@ import { DEFAULT_BEHAVIOR_TREE_THEME, normalizeCategory, normalizeStatus, toColo
  *   canReceiveParent:boolean,
  *   childCapacity?:{count:number,max:number,hasCapacity:boolean,label:string},
  *   childOrder?:number|null,
+ *   onReorderPointerDown?:(event:any) => void,
  *   validationSeverity?:'error'|'warning'|'',
  *   onNodePointerDown:(event:any,node:BehaviorTreeNode) => void,
  *   onNodeTap:(event:any,node:BehaviorTreeNode) => void,
@@ -36,18 +39,19 @@ import { DEFAULT_BEHAVIOR_TREE_THEME, normalizeCategory, normalizeStatus, toColo
  * }} options
  */
 export function createNodeView(options) {
-    const { node, type, ports, selectedNodeId, readonly, nodeWidth, nodeHeight } = options;
+    const { node, type, ports, selectedNodeId, readonly, nodeWidth, nodeHeight, reference = node.reference } = options;
+    const canOpen = reference && (reference.openable ?? !reference.dynamic);
     const theme = options.theme || DEFAULT_BEHAVIOR_TREE_THEME;
     const viewTheme = theme.nodeView;
     const view = new Container();
-    const bg = new Graphics();
+    const bg = new Graphics({label: "node-background"});
     const category = normalizeCategory(node.category || type.category);
     const status = normalizeStatus(node.status);
     const accent = toColor(type.color, theme.categoryColor[category]);
     const height = nodeVisualHeight(nodeHeight, ports);
     const selected = options.selectedNodeIds?.has(node.id) || node.id === selectedNodeId;
 
-    if (node.reference) {
+    if (reference) {
         const backing = new Graphics();
         backing.roundRect(-(nodeWidth / 2) + 6, -(height / 2) - 6, nodeWidth, height, theme.drawing.node.radius);
         backing.fill({ color: toColor(theme.drawing.node.fill, 0), alpha: theme.drawing.node.fillAlpha });
@@ -66,12 +70,13 @@ export function createNodeView(options) {
     }, theme.drawing);
     view.addChild(bg);
 
-    const title = String(node.label || node.name || node.id).replace(/([a-z\d])([A-Z])/g, "$1 $2");
-    const subtitle = node.reference ?
-        node.reference.dynamic ? 'Dynamic path' : 'Referenced tree' :
+    const title = reference?.label || (reference?.dynamic ? "Dynamic path" :
+        String(node.label || node.name || node.id).replace(/([a-z\d])([A-Z])/g, "$1 $2"));
+    const subtitle = reference ? reference.source || (reference.dynamic ? "Dynamic path" : "Referenced tree") :
         String(type.label || node.type || category);
     const repeatedSubtitle = title.replaceAll(" ", "").toLowerCase() === subtitle.toLowerCase();
     const label = new Text({
+        label: "node-title",
         text: title,
         style: {
             fontFamily: viewTheme.fontFamily,
@@ -81,7 +86,7 @@ export function createNodeView(options) {
             align: viewTheme.label.align,
             wordWrap: true,
             breakWords: true,
-            wordWrapWidth: nodeWidth - viewTheme.label.wordWrapPadding - (node.reference ? 24 : 0),
+            wordWrapWidth: nodeWidth - viewTheme.label.wordWrapPadding - (reference ? canOpen ? 56 : 24 : 0),
             lineHeight: viewTheme.label.lineHeight,
             letterSpacing: viewTheme.label.letterSpacing
         }
@@ -90,7 +95,7 @@ export function createNodeView(options) {
     label.resolution = viewTheme.textResolution;
 
     const typeLabel = new Text({
-        text: subtitle.toUpperCase(),
+        text: reference?.source ? subtitle : subtitle.toUpperCase(),
         style: {
             fontFamily: viewTheme.fontFamily,
             fontSize: viewTheme.typeLabel.fontSize,
@@ -99,7 +104,7 @@ export function createNodeView(options) {
             align: viewTheme.typeLabel.align,
             wordWrap: true,
             breakWords: true,
-            wordWrapWidth: nodeWidth - viewTheme.label.wordWrapPadding,
+            wordWrapWidth: nodeWidth - viewTheme.label.wordWrapPadding - (reference ? 22 : 0),
             letterSpacing: viewTheme.typeLabel.letterSpacing
         }
     });
@@ -117,8 +122,8 @@ export function createNodeView(options) {
         label.y = centerY - (typeLabel.height + 4) / 2;
         typeLabel.y = centerY + (label.height + 4) / 2;
     }
-    if (node.reference) {
-        label.x = 10;
+    if (reference) {
+        label.x = canOpen ? -6 : 10;
         typeLabel.x = 10;
         const symbol = new Graphics();
         symbol.position.set(-(nodeWidth / 2) + 30, 0);
@@ -142,6 +147,13 @@ export function createNodeView(options) {
     const executionViews = new Map();
 
     view.addChild(label, typeLabel);
+    if (canOpen && options.onOpenReference) {
+        addNodeBadge(view, {
+            text: "Open", x: nodeWidth / 2 - 9, y: -7, anchorX: 1,
+            fill: toColor(viewTheme.portLabel.background, 0), stroke: accent,
+            textFill: toColor(viewTheme.portLabel.fill, 0), alpha: 1, onTap: options.onOpenReference
+        }, theme);
+    }
     addExecutionPorts(view, {
         node,
         height,
@@ -168,34 +180,43 @@ export function createNodeView(options) {
         onPortPointerOver: options.onPortPointerOver,
         onPortPointerOut: options.onPortPointerOut
     });
+    const reorderGrip = options.onReorderPointerDown ? createReorderGrip({
+        order: options.childOrder,
+        left: -nodeWidth / 2,
+        top: -height / 2,
+        theme,
+        onPointerDown: options.onReorderPointerDown
+    }) : undefined;
+    if (reorderGrip) view.addChild(reorderGrip.view);
     addNodeIndicators(view, {
         height,
         nodeWidth,
         childCapacity: options.childCapacity,
-        childOrder: options.childOrder,
+        childOrder: reorderGrip ? null : options.childOrder,
         theme
     });
 
     view.eventMode = "static";
     view.cursor = readonly ? "pointer" : "grab";
-    view.hitArea = new Rectangle(
+    const body = new Rectangle(
         -(nodeWidth / 2) - viewTheme.hitArea.horizontalPadding,
         -(height / 2),
         nodeWidth + (viewTheme.hitArea.horizontalPadding * 2),
         height
     );
+    view.hitArea = reorderGrip ? {
+        contains: (x, y) => body.contains(x, y) || reorderGrip.contains(x, y)
+    } : body;
     view.on("pointerdown", event => options.onNodePointerDown(event, node));
     view.on("pointertap", event => options.onNodeTap(event, node));
     view.on("pointerover", () => { view.alpha = viewTheme.hoverAlpha; });
     view.on("pointerout", () => { view.alpha = viewTheme.normalAlpha; });
 
-    return { view, height, portAnchors, portViews, portLabelViews, executionAnchors, executionViews };
+    return { view, height, portAnchors, portViews, portLabelViews, executionAnchors, executionViews, reorderGrip };
 }
 
-/**
- * @param {number} nodeHeight
- * @param {{inputs:NormalizedBehaviorTreePort[], outputs:NormalizedBehaviorTreePort[]} | undefined} ports
- */
+/** @param {number} nodeHeight
+ * @param {{inputs:NormalizedBehaviorTreePort[], outputs:NormalizedBehaviorTreePort[]}|undefined} ports */
 export function nodeVisualHeight(nodeHeight, ports) {
     const count = Math.max(ports?.inputs.length || 0, ports?.outputs.length || 0);
     return Math.max(nodeHeight, 34 + (count * 16));
@@ -331,10 +352,9 @@ function addPortGroup(view, options) {
 function addPortLabel(view, options) {
     const viewTheme = options.theme.nodeView;
     const { port, direction, labelAnchor, labelX, y } = options;
-    const labelText = String(port.label || port.name || port.id);
     const labelBg = new Graphics();
     const text = new Text({
-        text: labelText,
+        text: String(port.label || port.name || port.id),
         style: {
             fontFamily: viewTheme.fontFamily,
             fontSize: viewTheme.portLabel.fontSize,
@@ -424,7 +444,8 @@ function addNodeIndicators(view, options) {
  *   stroke:number,
  *   textFill:number,
  *   alpha:number,
- *   anchorX?:number
+ *   anchorX?:number,
+ *   onTap?:()=>void
  * }} options
  * @param {Record<string, any>} theme
  */
@@ -453,7 +474,71 @@ function addNodeBadge(view, options, theme) {
     bg.stroke({ width: badge.strokeWidth, color: toColor(options.stroke, 0), alpha: badge.strokeAlpha });
     bg.position.set(options.x, options.y);
     text.position.set(options.x - (width * (anchorX - 0.5)), options.y);
+    if (options.onTap) {
+        bg.eventMode = "static";
+        bg.cursor = "pointer";
+        bg.hitArea = new Rectangle(-width * anchorX - 2, -height / 2 - 5, width + 4, height + 10);
+        bg.on("pointerdown", event => event.stopPropagation());
+        bg.on("pointertap", event => {
+            event.stopPropagation();
+            options.onTap();
+        });
+        text.eventMode = "none";
+    }
     view.addChild(bg, text);
+}
+
+/** @param {{order:number,left:number,top:number,theme:Record<string, any>,onPointerDown:(event:any) => void}} options */
+function createReorderGrip({ order, left, top, theme, onPointerDown }) {
+    const { fontFamily, textResolution, badge } = theme.nodeView;
+    const colors = badge.childOrder;
+    const { minWidth, height, fontSize, hitPadding, zoomFloor } = colors.grip;
+    const { selectionBox, background } = theme.canvas;
+    const view = new Container({ label: "reorder-grip", eventMode: "static", cursor: "grab", interactiveChildren: false });
+    const face = new Graphics();
+    const number = new Text({ text: String(order), resolution: textResolution,
+        style: { fontFamily, fontSize, fontWeight: badge.fontWeight } });
+    const width = Math.max(minWidth, Math.ceil(number.width) + 24);
+    const hit = new Rectangle(-hitPadding, -hitPadding, width + hitPadding * 2, height + hitPadding * 2);
+    number.anchor.set(0.5, 0.5);
+    number.position.set((width + 14) / 2, height / 2);
+    view.hitArea = hit;
+    view.addChild(face, number);
+
+    /** @param {boolean} hovered */
+    const paint = hovered => {
+        const ink = toColor(hovered ? background : colors.textFill, 0);
+        face.clear();
+        face.roundRect(0, 0, width, height, badge.radius);
+        face.fill({ color: toColor(hovered ? selectionBox.fill : colors.fill, 0) });
+        face.stroke({ color: toColor(hovered ? selectionBox.stroke : colors.stroke, 0), width: hovered ? 1.6 : 1 });
+        for (const dy of [-4, 0, 4]) {
+            face.circle(8, height / 2 + dy, 1.15);
+            face.circle(12, height / 2 + dy, 1.15);
+        }
+        face.fill({ color: ink });
+        number.style.fill = ink;
+    };
+    paint(false);
+    view.on("pointerenter", () => paint(true));
+    view.on("pointerleave", () => paint(false));
+    view.on("pointerdown", onPointerDown);
+    view.on("pointertap", event => event.stopPropagation());
+
+    return {
+        view,
+        /** @param {number} zoom */
+        setZoom(zoom) {
+            // Screen-sized during editing. Cap the world size in the overview.
+            const unit = 1 / Math.max(zoom, zoomFloor);
+            view.scale.set(unit);
+            view.position.set(left + (hitPadding + 2) * unit, top - (height + hitPadding + 3) * unit);
+        },
+        /** @param {number} x @param {number} y */
+        contains(x, y) {
+            return hit.contains((x - view.x) / view.scale.x, (y - view.y) / view.scale.y);
+        }
+    };
 }
 
 /** @param {number} size */

@@ -66,6 +66,7 @@ export const NODE_VIEW_THEME = {
         strokeWidth: 0.6,
         strokeAlpha: 0.85
     },
+    portReference: {read: "#67e8f9", write: "#fbbf24"},
     badge: {
         fontSize: 9,
         fontWeight: "800",
@@ -83,7 +84,14 @@ export const NODE_VIEW_THEME = {
             fill: "#0f172a",
             stroke: "#475569",
             textFill: "#cbd5e1",
-            alpha: 0.86
+            alpha: 0.86,
+            grip: {
+                minWidth: 36,
+                height: 22,
+                fontSize: 12,
+                hitPadding: 4,
+                zoomFloor: 0.4
+            }
         },
         childCapacity: {
             xInset: 6,
@@ -279,6 +287,7 @@ export const LIGHT_BEHAVIOR_TREE_THEME = mergeTheme(DEFAULT_BEHAVIOR_TREE_THEME,
     nodeView: {
         label: { fill: '#172033' }, typeLabel: { fill: '#475569' },
         portLabel: { fill: '#334155', background: '#ffffff', stroke: '#cbd5e1' },
+        portReference: {read: '#0e7490', write: '#92400e'},
         badge: {
             childOrder: { fill: '#eaf0f6', stroke: '#b8c7d8', textFill: '#334155' },
             childCapacity: { availableFill: '#dcfce7', fullFill: '#e2e8f0',
