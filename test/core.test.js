@@ -350,3 +350,70 @@ test("can still force centering when arranging", () => {
   assert.equal(positions.get("root").y, 80);
   assert.ok(positions.get("action").y > positions.get("root").y);
 });
+
+test("keeps declared type and unit when node-level metadata customizes a port", () => {
+    const tree = {nodes: [{id: "reader", type: "Reader", ports: {inputs: [{id: "value", label: "Distance"}]}}]};
+    const nodeTypes = {Reader: {ports: {inputs: [{id: "value", dataType: "Example.Distance", unit: "m"}]}}};
+    const port = normalizeBehaviorTree(tree, nodeTypes).portsById.get("reader:value");
+    assert.equal(port.dataType, "example.distance");
+    assert.equal(port.dataTypeLabel, "Example.Distance");
+    assert.equal(port.unit, "m");
+    assert.equal(port.label, "Distance");
+});
+
+test("uses a full valid distribution without traversing the execution hierarchy", () => {
+    const tree = {rootId: "root", nodes: [
+        {id: "root", children: ["step"], position: {x: 0, y: 0}},
+        {id: "step", position: {x: 320, y: 240}},
+        {id: "operation", position: {x: -400, y: 60}}
+    ]};
+    const normalized = normalizeBehaviorTree(tree);
+    normalized.childrenById.get = () => { throw Error("layout traversed a positioned graph"); };
+    const positions = layoutBehaviorTree(normalized);
+    assert.deepEqual(positions, new Map(tree.nodes.map(node => [node.id, node.position])));
+    positions.get("root").x = 100;
+    assert.equal(tree.nodes[0].position.x, 0);
+});
+
+test("recovers a fully coincident distribution using actual body heights", () => {
+    const ports = {inputs: Array.from({length: 12}, (_, index) => ({id: "p" + index}))};
+    const tree = {rootId: "root", nodes: [
+        {id: "root", children: ["step"], ports},
+        {id: "step", ports},
+        {id: "value1", category: "operation", ports},
+        {id: "value2", category: "operation", ports}
+    ].map(node => ({...node, position: {x: 17, y: -3}}))};
+    const normalized = normalizeBehaviorTree(tree);
+    const positions = layoutBehaviorTree(normalized);
+    for (const [id, point] of positions) {
+        for (const [otherId, other] of positions) {
+            if (id === otherId) continue;
+            assert.ok(Math.abs(point.x - other.x) >= 180 || Math.abs(point.y - other.y) >= 226,
+                id + " overlaps " + otherId);
+        }
+    }
+    assert.deepEqual(layoutBehaviorTree(normalized, {existingPositions: positions}), positions);
+    assert.deepEqual(tree.nodes[0].position, {x: 17, y: -3});
+    assert.deepEqual(layoutBehaviorTree(normalizeBehaviorTree({nodes: [{id: "single", position: {x: 0, y: 0}}]})),
+        new Map([["single", {x: 0, y: 0}]]));
+});
+
+test("restores the original complete layout when the cached view omits hidden nodes", () => {
+    const ports = {inputs: Array.from({length: 12}, (_, index) => ({id: "p" + index}))};
+    const normalized = normalizeBehaviorTree({rootId: "root", nodes: [
+        {id: "root", children: ["step"], ports},
+        {id: "step", ports},
+        {id: "value1", category: "operation", ports},
+        {id: "value2", category: "operation", ports}
+    ].map(node => ({...node, position: {x: 0, y: 0}}))});
+    const original = layoutBehaviorTree(normalized);
+    const cached = new Map(original);
+    cached.delete("value2");
+    assert.deepEqual(layoutBehaviorTree(normalized, {existingPositions: cached}), original);
+
+    // A cached node can have been moved into the slot of a hidden node.
+    cached.set("value1", {...original.get("value2")});
+    const recovered = layoutBehaviorTree(normalized, {existingPositions: cached});
+    for (const [id, point] of cached) assert.deepEqual(recovered.get(id), point);
+    assert.ok(Math.abs(recovered.get("value1").y - recovered.get("value2").y) >= 226);
+});

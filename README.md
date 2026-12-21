@@ -223,6 +223,16 @@ Diagnostics include severity, a code, a message and, where applicable, node,
 edge, port or path references. The canvas marks affected nodes and emits a
 `diagnostics` event after rendering.
 
+### Show selected node properties
+
+The optional `presentTree` callback can return a `nodeProperties` map
+indexed by node ID. Each entry contains an array of display-ready
+`{label, value}` strings. The renderer expands the node to show the rows.
+Compact mode hides the rows and restores the standard card size.
+Presentation preferences remain owned by the application and do not enter
+the tree model or edit history. Existing authored positions are preserved;
+use auto layout if expanded cards need more spacing.
+
 ### Customize the appearance
 
 The canvas starts with the dark theme. Select the light theme and pass partial
@@ -240,6 +250,14 @@ viewer.setTheme(createBehaviorTreeTheme({
 
 Node types can also define their own `color`. Explore the
 [theme defaults](./src/theme.js) for node, port, link, grid and animation options.
+
+Port definitions can include a display type (`dataTypeLabel`) and `unit`.
+The declared type determines the port color and its hover tooltip.
+
+Use `setShowDataFlow(false)` to hide data links and port references, and
+`setCompact(true)` to reduce node detail at any zoom. Both options are
+also available at construction time (`showDataFlow` and `compact`).
+They leave the tree, layout and editing history intact.
 
 ## Add your own controls
 
@@ -285,6 +303,9 @@ connection and cannot be resolved until execution.
 
 `setTree()` and `loadTree()` discard view positions cached for the previous
 model. Store positions in each node's `position` when they must survive a reload.
+Complete valid node positions are reused directly. If all nodes in a multi-node
+document share one coordinate, the viewer recovers a usable layout in its own
+copy of the tree and keeps those positions through subsequent edits.
 
 | Import | Use |
 | --- | --- |

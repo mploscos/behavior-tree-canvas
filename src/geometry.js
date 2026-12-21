@@ -1,3 +1,18 @@
+export const nodePropertyRowHeight = 15;
+
+/** @param {number} count */
+export function nodePropertyHeight(count) {
+    return count ? count * nodePropertyRowHeight + 24 : 0;
+}
+
+/** @param {number} nodeHeight
+ * @param {{inputs:import("./core.js").NormalizedBehaviorTreePort[], outputs:import("./core.js").NormalizedBehaviorTreePort[]}|undefined} ports
+ * @param {number} [propertyCount] */
+export function nodeVisualHeight(nodeHeight, ports, propertyCount = 0) {
+    const count = Math.max(ports?.inputs.length || 0, ports?.outputs.length || 0);
+    return Math.max(Math.max(nodeHeight, 34) + nodePropertyHeight(propertyCount), 34 + (count * 16));
+}
+
 /**
  * @param {number} index
  * @param {number} count

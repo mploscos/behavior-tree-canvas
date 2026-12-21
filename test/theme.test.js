@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createBehaviorTreeTheme } from '../src/theme.js';
+import { createBehaviorTreeTheme, portColor } from '../src/theme.js';
 
 test('light theme keeps readable node text and merges partial renderer overrides', () => {
     const dark = createBehaviorTreeTheme();
@@ -12,4 +12,13 @@ test('light theme keeps readable node text and merges partial renderer overrides
     assert.equal(light.canvas.animation.flowColor, '#007c99');
     assert.equal(light.canvas.grid.minorStep, dark.canvas.grid.minorStep);
     assert.throws(() => createBehaviorTreeTheme({}, 'sepia'), /Unknown behavior tree theme/);
+});
+
+test('uses stable colors for declared data types without a fixed vocabulary', () => {
+    const first = portColor('Example.Distance');
+    assert.match(first, /^#[0-9a-f]{6}$/i);
+    assert.equal(first, portColor('example.distance'));
+    assert.notEqual(first, portColor('Example.Duration'));
+    assert.notEqual(first, portColor('any'));
+    assert.equal(portColor('boolean'), portColor('bool'));
 });

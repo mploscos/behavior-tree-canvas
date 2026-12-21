@@ -1,11 +1,11 @@
-import { Application, Container, Graphics, Rectangle, Text } from "pixi.js";
+import { Application, Bounds, Container, Graphics, Rectangle, Text, UPDATE_PRIORITY } from "pixi.js";
 import { canConnect, canLinkChild, canReparentChild, firstFreeChildSlot, normalizeBehaviorTree, suggestNodeTypesForChild,
     suggestNodeTypesForPort, usesExplicitChildSlots, validateBehaviorTree } from "./core.js";
 import { drawExecutionPort, drawNodeBackground, drawPort } from "./drawing.js";
-import { clamp, pointerClient } from "./geometry.js";
-import { layoutBehaviorTree, reorderBranchPositions } from "./layout.js";
-import { createNodeView, nodeVisualHeight } from "./node-view.js";
-import { createPortReference } from "./port-reference.js";
+import { clamp, nodeVisualHeight, pointerClient } from "./geometry.js";
+import { layoutBehaviorTree, positionsAreCoincident, reorderBranchPositions } from "./layout.js";
+import { createNodeView } from "./node-view.js";
+import { createPortReference, portReferenceFitPadding } from "./port-reference.js";
 import { areSameDataType, createBehaviorTreeTheme, normalizeCategory, normalizeStatus, portColor, toColor } from "./theme.js";
 
 /**
@@ -36,6 +36,8 @@ import { areSameDataType, createBehaviorTreeTheme, normalizeCategory, normalizeS
  *   readonly?:boolean,
  *   reorderChildren?:boolean,
  *   showGrid?:boolean,
+ *   showDataFlow?:boolean,
+ *   compact?:boolean,
  *   nodeWidth?:number,
  *   nodeHeight?:number,
  *   horizontalGap?:number,
@@ -45,7 +47,7 @@ import { areSameDataType, createBehaviorTreeTheme, normalizeCategory, normalizeS
  *   historyLimit?:number,
  *   initialViewport?:BehaviorTreeViewport|null,
  *   initialPositions?:Map<string,BehaviorTreePoint>|null,
- *   presentTree?:((tree:BehaviorTreeModel)=>{hiddenNodes?:Set<string>,hiddenPorts?:Set<string>,portLabels?:Map<string,string>,nodeReferences?:Map<string,import("./core.js").BehaviorTreeReference>})|null,
+ *   presentTree?:((tree:BehaviorTreeModel)=>{hiddenNodes?:Set<string>,hiddenPorts?:Set<string>,portLabels?:Map<string,string>,nodeReferences?:Map<string,import("./core.js").BehaviorTreeReference>,nodeProperties?:Map<string,import("./core.js").BehaviorTreeNodeProperty[]>})|null,
  *   theme?:Record<string, any>
  * }} BehaviorTreeCanvasOptions
  * @typedef {{kind:'data', id:string, edge:BehaviorTreeEdge}} BehaviorTreeSelectedDataEdge
@@ -91,6 +93,8 @@ export class BehaviorTreeCanvas {
         if (Object.prototype.hasOwnProperty.call(options, "readonly")) assertBoolean(options.readonly, "readonly");
         if (Object.prototype.hasOwnProperty.call(options, "reorderChildren")) assertBoolean(options.reorderChildren, "reorderChildren");
         if (Object.prototype.hasOwnProperty.call(options, "showGrid")) assertBoolean(options.showGrid, "showGrid");
+        if (Object.hasOwn(options, "showDataFlow")) assertBoolean(options.showDataFlow, "showDataFlow");
+        if (Object.hasOwn(options, "compact")) assertBoolean(options.compact, "compact");
         const width = options.width ?? 960;
         const height = options.height ?? 640;
         const nodeWidth = options.nodeWidth ?? 184;
@@ -122,6 +126,8 @@ export class BehaviorTreeCanvas {
         this.readonly = options.readonly === true;
         this.reorderChildren = options.reorderChildren === true;
         this.showGrid = options.showGrid !== false;
+        this.showDataFlow = options.showDataFlow !== false;
+        this.compact = options.compact === true;
         this.nodeWidth = nodeWidth;
         this.nodeHeight = nodeHeight;
         this.horizontalGap = horizontalGap;
@@ -141,27 +147,34 @@ export class BehaviorTreeCanvas {
     async mount() {
         if (this.app) return this;
         this.app = new Application();
+        const target = this.resizeTo;
+        const width = target === window ? window.innerWidth : target ? target.clientWidth : this.width;
+        const height = target === window ? window.innerHeight : target ? target.clientHeight : this.height;
         await this.app.init({
-            width: this.width,
-            height: this.height,
+            width: width > 0 ? width : this.width,
+            height: height > 0 ? height : this.height,
             antialias: true,
             autoDensity: true,
             resolution: window.devicePixelRatio || 1,
-            resizeTo: this.resizeTo || undefined,
             background: this.background,
             backgroundAlpha: this.backgroundAlpha
         });
         this.app.canvas.tabIndex = 0;
         this.target.appendChild(this.app.canvas);
         this.app.stage.sortableChildren = true;
+        this.app.stage.hitArea = this.app.screen;
         this.#setupScene();
         this.#bindInput();
         this.#bindAnimations();
         if (this.#initialViewport) this.setViewport(this.#initialViewport);
         this.render();
-        this.#resizeObserver = new ResizeObserver(() => this.#resize());
-        this.#resizeObserver.observe(this.target);
-        this.#resize();
+        if (this.resizeTo === window) {
+            window.addEventListener("resize", this.#resizeToTarget);
+        } else if (this.resizeTo) {
+            this.#resizeObserver = new ResizeObserver(this.#resizeToTarget);
+            this.#resizeObserver.observe(this.resizeTo);
+        }
+        this.#resizeToTarget();
         return this;
     }
 
@@ -169,6 +182,11 @@ export class BehaviorTreeCanvas {
         this.#cancelChildReorder();
         this.#unbindInput();
         this.#unbindAnimations();
+        if (this.app) {
+            window.removeEventListener("resize", this.#resizeToTarget);
+            if (this.#pendingResize) this.app.ticker?.remove(this.#applyResize);
+        }
+        this.#pendingResize = null;
         this.#resizeObserver?.disconnect();
         this.#resizeObserver = null;
         this.#clearScene();
@@ -409,6 +427,26 @@ export class BehaviorTreeCanvas {
         this.render();
     }
 
+    /** @param {boolean} visible */
+    setShowDataFlow(visible) {
+        assertBoolean(visible, "showDataFlow");
+        if (this.showDataFlow === visible) return;
+        this.showDataFlow = visible;
+        if (visible && this.app) this.#placePortReferences();
+        this.#syncPortLabels();
+        if (!visible && this.selectedEdgeId && !isChildEdgeId(this.selectedEdgeId)) {
+            this.#clearSelection();
+        }
+    }
+
+    /** @param {boolean} compact */
+    setCompact(compact) {
+        assertBoolean(compact, "compact");
+        if (this.compact === compact) return;
+        this.compact = compact;
+        this.render();
+    }
+
     /** @param {Record<string, any>} theme */
     setTheme(theme) {
         assertPlainObject(theme, "theme");
@@ -462,6 +500,7 @@ export class BehaviorTreeCanvas {
 
     /** @param {string} edgeId */
     selectDataEdge(edgeId) {
+        if (!this.showDataFlow) return;
         this.selectedEdgeId = String(edgeId || "");
         this.selectedNodeId = "";
         this.#selectedNodeIds.clear();
@@ -600,7 +639,10 @@ export class BehaviorTreeCanvas {
         delete next.children;
         this.#recordHistory();
         Object.assign(node, next);
-        if (node.position) this.#nodePositions.set(id, { ...node.position });
+        if (Object.hasOwn(patch, "position")) {
+            if (node.position) this.#nodePositions.set(id, { ...node.position });
+            else this.#nodePositions.delete(id);
+        }
         this.selectedNodeId = id;
         this.selectedEdgeId = "";
         this.#selectedNodeIds = new Set([id]);
@@ -855,10 +897,12 @@ export class BehaviorTreeCanvas {
         this.#normalized = normalizeBehaviorTree(this.tree, this.nodeTypes);
         this.#diagnostics = validateBehaviorTree(this.#normalized);
         this.#diagnosticsByNodeId = diagnosticsByNodeId(this.#diagnostics);
-        const {hiddenNodes = new Set(), hiddenPorts = new Set(), portLabels = new Map(), nodeReferences = new Map()} =
+        const {hiddenNodes = new Set(), hiddenPorts = new Set(), portLabels = new Map(), nodeReferences = new Map(), nodeProperties = new Map()} =
             this.presentTree?.(this.tree) || {};
         this.#hiddenPorts = hiddenPorts;
         this.#nodeReferences = nodeReferences;
+        this.#nodeProperties = nodeProperties;
+        const recoverLayout = positionsAreCoincident(this.#normalized.nodes.map(node => node.position));
         this.#positions = layoutBehaviorTree(this.#normalized, {
             nodeWidth: this.nodeWidth,
             nodeHeight: this.nodeHeight,
@@ -867,11 +911,13 @@ export class BehaviorTreeCanvas {
             preservePositions: !this.#forceArrange,
             preferExistingPositions: this.reorderChildren,
             center: this.#forceArrange ? true : undefined,
-            existingPositions: this.#nodePositions
+            existingPositions: this.#nodePositions,
+            nodeProperties: this.#nodeProperties
         });
 
+        if (recoverLayout) this.#storePositions(this.#positions.keys());
         for (const [nodeId, point] of this.#positions) {
-            if (!this.#nodePositions.has(nodeId)) this.#nodePositions.set(nodeId, { ...point });
+            if (recoverLayout || !this.#nodePositions.has(nodeId)) this.#nodePositions.set(nodeId, { ...point });
         }
         for (const id of hiddenNodes) this.#positions.delete(id);
         const previousSelection = this.#selectedNodeIds.size;
@@ -879,7 +925,7 @@ export class BehaviorTreeCanvas {
         if (hiddenNodes.has(this.selectedNodeId)) this.selectedNodeId = [...this.#selectedNodeIds].at(-1) || "";
         const edge = this.selectedEdgeId && (isChildEdgeId(this.selectedEdgeId) ?
             this.#findTreeChildEdge(this.selectedEdgeId) : this.#findTreeDataEdge(this.selectedEdgeId));
-        const hiddenEdge = edge && (hiddenNodes.has(edge.fromNodeId) || hiddenNodes.has(edge.toNodeId) ||
+        const hiddenEdge = edge && ((!this.showDataFlow && !isChildEdgeId(this.selectedEdgeId)) || hiddenNodes.has(edge.fromNodeId) || hiddenNodes.has(edge.toNodeId) ||
             hiddenPorts.has(`${edge.fromNodeId}:${edge.fromPortId}`) || hiddenPorts.has(`${edge.toNodeId}:${edge.toPortId}`));
         if (hiddenEdge) this.selectedEdgeId = "";
         const selectionChanged = previousSelection !== this.#selectedNodeIds.size || Boolean(hiddenEdge);
@@ -891,6 +937,7 @@ export class BehaviorTreeCanvas {
         }
 
         this.#edgeLayer.removeChildren().forEach(child => child.destroy({ children: true }));
+        this.#dataEdgeLayer.removeChildren().forEach(child => child.destroy({ children: true }));
         this.#nodeLayer.removeChildren().forEach(child => child.destroy({ children: true }));
         this.#entranceAnimations.clear();
         this.#runningNodeBackgrounds.clear();
@@ -901,6 +948,7 @@ export class BehaviorTreeCanvas {
         this.#portAnchors.clear();
         this.#portViews.clear();
         this.#portLabelViews.clear();
+        this.#hoveredPortId = "";
         this.#executionAnchors.clear();
         this.#executionPortViews.clear();
         this.#drawGrid();
@@ -938,9 +986,13 @@ export class BehaviorTreeCanvas {
         if (!this.app || !this.#positions.size) return;
         const bounds = this.#treeBounds();
         const screen = this.app.screen;
-        const margin = 120;
-        const scaleX = screen.width / Math.max(1, bounds.width + margin);
-        const scaleY = screen.height / Math.max(1, bounds.height + margin);
+        const hasReferences = this.showDataFlow && this.#portReferences.size > 0;
+        const paddingX = Math.max(20, hasReferences ? portReferenceFitPadding.x + 4 : 0);
+        const grip = this.theme.nodeView.badge.childOrder.grip;
+        const gripPadding = this.#resizeReorderGrips.length ? grip.height + 2 * grip.hitPadding + 7 : 0;
+        const paddingY = Math.max(20, hasReferences ? portReferenceFitPadding.y + 4 : 0, gripPadding);
+        const scaleX = Math.max(1, screen.width - 2 * paddingX) / Math.max(1, bounds.width);
+        const scaleY = Math.max(1, screen.height - 2 * paddingY) / Math.max(1, bounds.height);
         this.setViewport({center: {x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2},
             scale: Math.max(this.minZoom, Math.min(scaleX, scaleY))});
     }
@@ -954,20 +1006,24 @@ export class BehaviorTreeCanvas {
         this.#edgeLayer.zIndex = 10;
         this.#nodeLayer.label = "nodes";
         this.#nodeLayer.zIndex = 20;
+        this.#dataEdgeLayer.zIndex = 11;
+        this.#dataEdgeLayer.visible = this.showDataFlow;
         this.#overlayLayer.label = "overlay";
         this.#overlayLayer.zIndex = 30;
         this.#overlayLayer.addChild(this.#selectionBox);
         this.#overlayLayer.addChild(this.#connectionPreview);
         this.#overlayLayer.addChild(this.#childReorderPreview, this.#childReorderLabel);
-        this.#viewport.addChild(this.#gridLayer, this.#edgeLayer, this.#nodeLayer, this.#overlayLayer);
+        this.#viewport.addChild(this.#gridLayer, this.#edgeLayer, this.#dataEdgeLayer, this.#nodeLayer, this.#overlayLayer);
         this.#childReorderGhostLabel.visible = true;
         this.#childReorderGhost.addChild(this.#childReorderGhostBackground, this.#childReorderGhostLabel);
-        this.app.stage.addChild(this.#viewport, this.#portReferenceLayer, this.#childReorderGhost);
+        this.#portTooltip.addChild(this.#portTooltipBackground, this.#portTooltipText);
+        this.app.stage.addChild(this.#viewport, this.#portReferenceLayer, this.#childReorderGhost, this.#portTooltip);
     }
 
     #clearScene() {
         this.#gridLayer.removeChildren().forEach(child => child.destroy({ children: true }));
         this.#edgeLayer.removeChildren().forEach(child => child.destroy({ children: true }));
+        this.#dataEdgeLayer.removeChildren().forEach(child => child.destroy({ children: true }));
         this.#nodeLayer.removeChildren().forEach(child => child.destroy({ children: true }));
         this.#overlayLayer.removeChildren().forEach(child => child.destroy({ children: true }));
         this.#clearPortReferences();
@@ -980,6 +1036,7 @@ export class BehaviorTreeCanvas {
         this.#portLabelViews.clear();
         this.#connectedPortIds.clear();
         this.#hoveredPortId = "";
+        this.#portTooltip.visible = false;
         this.#executionPortViews.clear();
         this.#executionAnchors.clear();
         this.#compatiblePortIds.clear();
@@ -1120,7 +1177,7 @@ export class BehaviorTreeCanvas {
             link.eventMode = "static";
             link.cursor = this.readonly ? "default" : "pointer";
             link.on("pointertap", event => this.#handleDataEdgeTap(event, edge));
-            this.#edgeLayer.addChild(link);
+            this.#dataEdgeLayer.addChild(link);
         }
     }
 
@@ -1163,6 +1220,8 @@ export class BehaviorTreeCanvas {
                 selectedNodeId: this.selectedNodeId,
                 selectedNodeIds: this.#selectedNodeIds,
                 readonly: this.readonly,
+                compact: this.compact,
+                properties: this.#nodeProperties.get(node.id),
                 nodeWidth: this.nodeWidth,
                 nodeHeight: this.nodeHeight,
                 canHaveChildren: this.#canNodeHaveChildren(node),
@@ -1226,7 +1285,7 @@ export class BehaviorTreeCanvas {
     }
 
     #placePortReferences() {
-        if (!this.#portReferences.size) return;
+        if (!this.showDataFlow || !this.#portReferences.size) return;
         const {x: offsetX, y: offsetY, scale: {x: zoom}} = this.#viewport;
         const {width, height} = this.app.screen;
         const screen = {left: 4, right: width - 4, top: 4, bottom: height - 4};
@@ -1258,7 +1317,7 @@ export class BehaviorTreeCanvas {
             reference.place({
                 x: anchor.direction === "input" ? body.left : body.right,
                 y: (view.y + anchor.y * view.scale.y) * zoom + offsetY
-            }, body, obstacles, screen, zoom);
+            }, body, obstacles, screen, zoom, this.compact);
         }
     }
 
@@ -1935,6 +1994,7 @@ export class BehaviorTreeCanvas {
 
     #redrawEdges() {
         this.#edgeLayer.removeChildren().forEach(child => child.destroy({ children: true }));
+        this.#dataEdgeLayer.removeChildren().forEach(child => child.destroy({ children: true }));
         this.#runningEdgeViews.clear();
         this.#flowEdgeViews.clear();
         this.#drawEdges();
@@ -2088,13 +2148,59 @@ export class BehaviorTreeCanvas {
         return ids;
     }
 
-    #resize() {
-        if (!this.app) return;
-        this.app.stage.hitArea = new Rectangle(0, 0, this.app.screen.width, this.app.screen.height);
-        this.#drawGrid();
-        if (!this.#hasFitted && this.#positions.size) this.fit();
-        else this.#placePortReferences();
+    /**
+     * Resize the drawing buffer just before the next render, preserving the world center and zoom.
+     * Pass null to fit the tree to the new size.
+     * @param {number} width @param {number} height @param {BehaviorTreeViewport|null} [viewport]
+     * @returns {boolean} Whether a mounted drawing buffer was available.
+     */
+    resize(width, height, viewport) {
+        assertPositiveNumber(width, "width");
+        assertPositiveNumber(height, "height");
+        const app = this.app;
+        if (!app?.renderer) return false;
+        width = Math.round(width);
+        height = Math.round(height);
+        if (width === 0 || height === 0) return false;
+        const previous = this.#pendingResize;
+        if (!previous && viewport === undefined && width === app.screen.width && height === app.screen.height) return true;
+
+        this.#pendingResize = {width, height, viewport: viewport === undefined ? previous?.viewport : viewport};
+        if (app.ticker.started) {
+            // Pixi renders at LOW priority; resize the buffer before that render.
+            if (!previous) app.ticker.addOnce(this.#applyResize, undefined, UPDATE_PRIORITY.HIGH);
+        } else {
+            if (previous) app.ticker.remove(this.#applyResize);
+            if (this.#applyResize()) app.render();
+        }
+        return true;
     }
+
+    #applyResize = () => {
+        const app = this.app;
+        const request = this.#pendingResize;
+        this.#pendingResize = null;
+        if (!app || !request) return false;
+        const {width, height, viewport} = request;
+        const changed = app.screen.width !== width || app.screen.height !== height;
+        if (!changed && viewport === undefined) return false;
+
+        const camera = viewport === undefined ? (this.#hasFitted ? this.getViewport() : null) : viewport;
+        if (changed) {
+            app.renderer.resize(width, height);
+            app.stage.hitArea = app.screen;
+        }
+        if (camera) this.setViewport(camera);
+        else this.fit();
+        return true;
+    };
+
+    #resizeToTarget = () => {
+        if (!this.resizeTo) return;
+        const width = this.resizeTo === window ? window.innerWidth : this.resizeTo.clientWidth;
+        const height = this.resizeTo === window ? window.innerHeight : this.resizeTo.clientHeight;
+        if (width > 0 && height > 0) this.resize(width, height);
+    };
 
     /**
      * @param {number} clientX
@@ -2129,6 +2235,7 @@ export class BehaviorTreeCanvas {
 
     #emitViewportChange() {
         this.#placePortReferences();
+        this.#positionPortTooltip();
         this.#emit("viewportchange", {
             x: this.#viewport.x,
             y: this.#viewport.y,
@@ -2137,20 +2244,24 @@ export class BehaviorTreeCanvas {
     }
 
     #treeBounds() {
-        const padX = this.nodeWidth / 2;
-        const padY = this.nodeHeight / 2;
-        let minX = Number.POSITIVE_INFINITY;
-        let maxX = Number.NEGATIVE_INFINITY;
-        let minY = Number.POSITIVE_INFINITY;
-        let maxY = Number.NEGATIVE_INFINITY;
+        const bounds = new Bounds();
+        const halfWidth = this.nodeWidth / 2;
         for (const [nodeId, point] of this.#positions) {
-            const nodePadY = Math.max(padY, this.#nodeHeightForNodeId(nodeId) / 2);
-            minX = Math.min(minX, point.x - padX);
-            maxX = Math.max(maxX, point.x + padX);
-            minY = Math.min(minY, point.y - nodePadY);
-            maxY = Math.max(maxY, point.y + nodePadY);
+            const halfHeight = this.#nodeHeightForNodeId(nodeId) / 2;
+            bounds.addFrame(point.x - halfWidth, point.y - halfHeight, point.x + halfWidth, point.y + halfHeight);
         }
-        return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+        // Measure the persistent labels in node coordinates, independently of
+        // the current zoom, hover state and entrance animations.
+        for (const [portId, label] of this.#portLabelViews) {
+            if (!this.#hasPersistentPortLabel(portId)) continue;
+            const point = this.#positions.get(this.#portAnchors.get(portId).nodeId);
+            const local = label.getLocalBounds();
+            bounds.addFrame(point.x + local.minX, point.y + local.minY, point.x + local.maxX, point.y + local.maxY);
+        }
+        if (this.showDataFlow && this.#dataEdgeLayer.children.length) {
+            bounds.addBounds(this.#dataEdgeLayer.getLocalBounds());
+        }
+        return bounds;
     }
 
     /** @param {BehaviorTreeNode} node */
@@ -2286,7 +2397,7 @@ export class BehaviorTreeCanvas {
     /** @param {BehaviorTreeNode} node */
     #nodeVisualHeight(node) {
         const ports = this.#visiblePorts(node.id);
-        return nodeVisualHeight(this.nodeHeight, ports);
+        return nodeVisualHeight(this.nodeHeight, ports, this.compact ? 0 : this.#nodeProperties.get(node.id)?.length || 0);
     }
 
     /**
@@ -2498,12 +2609,66 @@ export class BehaviorTreeCanvas {
     #syncPortLabels() {
         const drag = this.#drag;
         const source = drag && drag.kind === "connect" ? drag.port.fullId : "";
-        this.#portReferenceLayer.visible = !source;
+        this.#dataEdgeLayer.visible = this.showDataFlow;
+        this.#portReferenceLayer.visible = this.showDataFlow && !source;
         for (const [portId, label] of this.#portLabelViews) {
             label.visible = source
                 ? portId === source || this.#compatiblePortIds.has(portId)
-                : !this.#portReferences.has(portId) && (this.#connectedPortIds.has(portId) || portId === this.#hoveredPortId);
+                : this.#hasPersistentPortLabel(portId) && portId !== this.#hoveredPortId;
         }
+        this.#updatePortTooltip();
+    }
+
+    /** @param {string} portId */
+    #hasPersistentPortLabel(portId) {
+        return this.showDataFlow && !this.compact && !this.#portReferences.has(portId) &&
+            this.#connectedPortIds.has(portId);
+    }
+
+    #updatePortTooltip() {
+        const port = this.#normalized?.portsById.get(this.#hoveredPortId);
+        this.#portTooltip.visible = Boolean(port) && !this.#drag;
+        if (!this.#portTooltip.visible) return;
+        const theme = this.theme.nodeView;
+        const style = theme.portLabel;
+        const label = String(port.label || port.name || port.id);
+        const description = port.dataTypeLabel + (port.unit ? ` · ${port.unit}` : "");
+        this.#portTooltipText.text = `${label}\n${description}`;
+        this.#portTooltipText.style = {
+            fontFamily: theme.fontFamily,
+            fontSize: 13,
+            fill: toColor(style.fill, 0),
+            wordWrap: true,
+            breakWords: true,
+            wordWrapWidth: Math.max(40, Math.min(300, this.app.screen.width - 24))
+        };
+        this.#portTooltipText.position.set(8, 6);
+        this.#portTooltipBackground.clear();
+        this.#portTooltipBackground.roundRect(0, 0, this.#portTooltipText.width + 16,
+            this.#portTooltipText.height + 12, style.radius);
+        this.#portTooltipBackground.fill({color: toColor(style.background, 0), alpha: 1});
+        this.#portTooltipBackground.stroke({width: 1, color: toColor(portColor(port.dataType), 0)});
+        this.#positionPortTooltip();
+    }
+
+    #positionPortTooltip() {
+        if (!this.#portTooltip.visible) return;
+        const anchor = this.#portAnchors.get(this.#hoveredPortId);
+        const node = anchor && this.#nodeViews.get(anchor.nodeId);
+        if (!node) {
+            this.#portTooltip.visible = false;
+            return;
+        }
+        const {x: offsetX, y: offsetY, scale: {x: zoom}} = this.#viewport;
+        const x = offsetX + (node.x + anchor.x * node.scale.x) * zoom;
+        const y = offsetY + (node.y + anchor.y * node.scale.y) * zoom;
+        const width = this.#portTooltipText.width + 16;
+        const height = this.#portTooltipText.height + 12;
+        const desiredX = anchor.direction === "input" ? x - width - 12 : x + 12;
+        this.#portTooltip.position.set(
+            clamp(desiredX, 4, Math.max(4, this.app.screen.width - width - 4)),
+            clamp(y - height - 8, 4, Math.max(4, this.app.screen.height - height - 4))
+        );
     }
 
     /**
@@ -2568,7 +2733,10 @@ export class BehaviorTreeCanvas {
     #storePositions(ids) {
         for (const id of ids) {
             const node = findTreeNode(this.tree, id);
-            if (node) node.position = { ...this.#positions.get(id) };
+            if (!node) continue;
+            node.position = { ...this.#positions.get(id) };
+            const normalized = this.#normalized.nodesById.get(id);
+            if (normalized) normalized.position = node.position;
         }
     }
 
@@ -2612,6 +2780,8 @@ export class BehaviorTreeCanvas {
     readonly;
     reorderChildren;
     showGrid;
+    showDataFlow;
+    compact;
     nodeWidth;
     nodeHeight;
     horizontalGap;
@@ -2631,8 +2801,12 @@ export class BehaviorTreeCanvas {
     #gridLayer = new Graphics();
     /** @type {Container} */
     #edgeLayer = new Container();
+    #dataEdgeLayer = new Container({label: "data-edges"});
     /** @type {Container} */
     #nodeLayer = new Container();
+    #portTooltip = new Container({label: "port-tooltip", eventMode: "none", visible: false});
+    #portTooltipBackground = new Graphics();
+    #portTooltipText = new Text({text: ""});
     #portReferenceLayer = new Container({label: "port-references", sortableChildren: true});
     /** @type {Map<string, ReturnType<typeof createPortReference>>} */
     #portReferences = new Map();
@@ -2690,12 +2864,16 @@ export class BehaviorTreeCanvas {
     #normalized = null;
     #hiddenPorts = new Set();
     #nodeReferences = new Map();
+    /** @type {Map<string, import("./core.js").BehaviorTreeNodeProperty[]>} */
+    #nodeProperties = new Map();
     /** @type {import('./core.js').BehaviorTreeDiagnostic[]} */
     #diagnostics = [];
     /** @type {Map<string, 'error'|'warning'>} */
     #diagnosticsByNodeId = new Map();
     /** @type {ResizeObserver | null} */
     #resizeObserver = null;
+    /** @type {{width:number,height:number,viewport:BehaviorTreeViewport|null|undefined}|null} */
+    #pendingResize = null;
     /** @type {Map<string, Set<(event:any) => void>>} */
     #listeners = new Map();
     /** @type {Set<string>} */

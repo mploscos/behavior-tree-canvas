@@ -1,3 +1,5 @@
+import { Color } from "pixi.js";
+
 export const STATUS_COLOR = {
     idle: "#64748b",
     running: "#38bdf8",
@@ -360,6 +362,8 @@ export function toColor(value, fallback) {
     return typeof fallback === "string" ? toColor(fallback, 0) : fallback;
 }
 
+const TYPE_COLORS = new Map();
+
 /** @param {string | undefined} dataType */
 export function portColor(dataType) {
     const type = String(dataType || "any").toLowerCase();
@@ -368,7 +372,19 @@ export function portColor(dataType) {
     if (type === "string") return "#a78bfa";
     if (type === "vector" || type === "vector2" || type === "vector3" || type === "point") return "#34d399";
     if (type === "entity" || type === "object") return "#fb7185";
-    return "#94a3b8";
+    if (type === "any") return "#94a3b8";
+    if (!TYPE_COLORS.has(type)) {
+        let hash = 2166136261;
+        for (const character of type) {
+            hash = Math.imul(hash ^ character.codePointAt(0), 16777619);
+        }
+        const value = hash >>> 0;
+        const hue = value % 360;
+        const saturation = 58 + (value >>> 9) % 22;
+        const lightness = 57 + (value >>> 17) % 13;
+        TYPE_COLORS.set(type, new Color(`hsl(${hue}, ${saturation}%, ${lightness}%)`).toHex());
+    }
+    return TYPE_COLORS.get(type);
 }
 
 /**

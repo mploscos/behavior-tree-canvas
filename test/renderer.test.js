@@ -501,3 +501,74 @@ test("hiding a selected node keeps it undoable and out of keyboard deletion", ()
     assert.deepEqual(viewer.getNodePositions().get("reader"), {x: 340, y: 120});
     assert.equal(viewer.getTree().nodes.length, 2);
 });
+
+test("view preferences do not change the tree, layout, selection or history", () => {
+    const tree = {rootId: "root", nodes: [{id: "root", children: ["step"]}, {id: "step"}]};
+    const viewer = new BehaviorTreeCanvas({target: {}, tree});
+    viewer.render();
+    viewer.selectNode("step");
+    const positions = viewer.getNodePositions();
+    viewer.setCompact(true);
+    viewer.setShowDataFlow(false);
+    assert.equal(viewer.compact, true);
+    assert.equal(viewer.showDataFlow, false);
+    assert.deepEqual(viewer.getTree(), tree);
+    assert.deepEqual(viewer.getNodePositions(), positions);
+    assert.equal(viewer.selectedNodeId, "step");
+    assert.equal(viewer.canUndo(), false);
+    assert.throws(() => viewer.setCompact("true"), TypeError);
+});
+
+test("hidden data edges cannot be selected for deletion", () => {
+    const tree = {nodes: [
+        {id: "a", ports: {outputs: [{id: "value", dataType: "string"}]}},
+        {id: "b", ports: {inputs: [{id: "value", dataType: "string"}]}}
+    ]};
+    const viewer = new BehaviorTreeCanvas({target: {}, tree, showDataFlow: false});
+    const edge = viewer.connectPorts("a:value", "b:value");
+    assert.ok(edge);
+    viewer.selectDataEdge(edge.id);
+    assert.equal(viewer.selectedEdgeId, "");
+    assert.equal(viewer.deleteSelection(), false);
+    viewer.setShowDataFlow(true);
+    viewer.selectDataEdge(edge.id);
+    assert.equal(viewer.selectedEdgeId, edge.id);
+    viewer.setShowDataFlow(false);
+    assert.equal(viewer.selectedEdgeId, "");
+    assert.equal(viewer.getTree().edges.length, 1);
+});
+
+test("recovers collapsed imported coordinates once and preserves them through editing and presentation", () => {
+    const source = {rootId: "root", nodes: [
+        {id: "root", children: ["step"]},
+        {id: "step"},
+        {id: "value", category: "operation"}
+    ].map(node => ({...node, position: {x: 0, y: 0}}))};
+    const viewer = new BehaviorTreeCanvas({target: {}, tree: source});
+    let changes = 0;
+    viewer.on("treechange", () => { changes += 1; });
+    viewer.render();
+    const positions = viewer.getNodePositions();
+    assert.equal(new Set([...positions.values()].map(point => point.x + "," + point.y)).size, 3);
+    assert.equal(changes, 0);
+    assert.equal(viewer.canUndo(), false);
+    assert.ok(source.nodes.every(node => node.position.x === 0 && node.position.y === 0));
+    viewer.on("nodeactivate", ({node}) => {
+        assert.deepEqual(node.position, positions.get(node.id));
+    });
+    viewer.activateNode("step");
+    viewer.setCompact(true);
+    viewer.setShowDataFlow(false);
+    assert.deepEqual(viewer.getNodePositions(), positions);
+    viewer.updateNode("step", {label: "Renamed"});
+    assert.deepEqual(viewer.getNodePositions(), positions);
+    viewer.createNode({id: "new", position: {x: 900, y: 100}});
+    for (const [id, point] of positions) assert.deepEqual(viewer.getNodePositions().get(id), point);
+    viewer.undo();
+    assert.deepEqual(viewer.getNodePositions(), positions);
+    viewer.undo();
+    assert.deepEqual(viewer.getNodePositions(), positions);
+    viewer.loadTree(source, {positions});
+    assert.deepEqual(viewer.getNodePositions(), positions);
+    assert.deepEqual(viewer.getTree().nodes.map(node => node.position), source.nodes.map(node => positions.get(node.id)));
+});

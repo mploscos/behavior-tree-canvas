@@ -1,5 +1,7 @@
 export type BehaviorTreeNodeCategory = 'root' | 'composite' | 'decorator' | 'action' | 'condition' | 'subtree' | 'operation' | 'unknown';
 export type BehaviorTreeNodeStatus = 'idle' | 'running' | 'success' | 'failure' | 'skipped' | 'halted' | 'disabled' | 'unknown';
+export type BehaviorTreeNodeProperty = { label: string; value: string };
+
 export type BehaviorTreePortDirection = 'input' | 'output';
 export type BehaviorTreePoint = { x: number; y: number };
 export type BehaviorTreeViewport = { center: BehaviorTreePoint; scale: number };
@@ -14,6 +16,8 @@ export type BehaviorTreePort = {
   name?: string;
   direction?: BehaviorTreePortDirection | string;
   dataType?: string;
+  dataTypeLabel?: string;
+  unit?: string;
   type?: string;
   required?: boolean;
   multiple?: boolean;
@@ -103,6 +107,7 @@ export type NormalizedBehaviorTreePort = BehaviorTreePort & {
   nodeId: string;
   direction: BehaviorTreePortDirection;
   dataType: string;
+  dataTypeLabel: string;
 };
 
 export type NormalizedBehaviorTreeChildEdge = {
@@ -146,6 +151,7 @@ export type BehaviorTreeLayoutOptions = {
   preferExistingPositions?: boolean;
   center?: boolean;
   existingPositions?: Map<string, BehaviorTreePoint>;
+  nodeProperties?: Map<string, BehaviorTreeNodeProperty[]>;
 };
 
 export type BehaviorTreeConnectResult = {
@@ -278,6 +284,8 @@ export type BehaviorTreeCanvasOptions = {
   readonly?: boolean;
   reorderChildren?: boolean;
   showGrid?: boolean;
+  showDataFlow?: boolean;
+  compact?: boolean;
   nodeWidth?: number;
   nodeHeight?: number;
   horizontalGap?: number;
@@ -287,12 +295,13 @@ export type BehaviorTreeCanvasOptions = {
   historyLimit?: number;
   initialViewport?: BehaviorTreeViewport | null;
   initialPositions?: Map<string, BehaviorTreePoint> | null;
-  /** Filter the graph and override port and node references for presentation. */
+  /** Filter the graph and provide port references, node references and property summaries for presentation. */
   presentTree?: ((tree: BehaviorTreeModel) => {
     hiddenNodes?: Set<string>;
     hiddenPorts?: Set<string>;
     portLabels?: Map<string, string>;
     nodeReferences?: Map<string, BehaviorTreeReference>;
+    nodeProperties?: Map<string, BehaviorTreeNodeProperty[]>;
   }) | null;
   theme?: Record<string, any>;
 };
@@ -342,6 +351,8 @@ export class BehaviorTreeCanvas {
   readonly: boolean;
   reorderChildren: boolean;
   showGrid: boolean;
+  showDataFlow: boolean;
+  compact: boolean;
   nodeWidth: number;
   nodeHeight: number;
   horizontalGap: number;
@@ -360,6 +371,8 @@ export class BehaviorTreeCanvas {
   getNodePositions(): Map<string, BehaviorTreePoint>;
   getViewport(): BehaviorTreeViewport | null;
   setViewport(viewport: BehaviorTreeViewport): void;
+  /** Resize the drawing buffer before the next render, preserving the viewport by default. Pass null to fit the tree. */
+  resize(width: number, height: number, viewport?: BehaviorTreeViewport | null): boolean;
   screenToWorld(point: BehaviorTreePoint): BehaviorTreePoint;
   previewInsertion(typeId: string, screen: BehaviorTreePoint): BehaviorTreeInsertion | null;
   clearInsertionPreview(): void;
@@ -375,6 +388,8 @@ export class BehaviorTreeCanvas {
   setExecutionFlow(flow?: { nodeIds?: string[]; edgeIds?: string[] } | string[]): void;
   clearExecutionFlow(): void;
   setNodeTypes(nodeTypes: Record<string, BehaviorTreeNodeType>): void;
+  setShowDataFlow(visible: boolean): void;
+  setCompact(compact: boolean): void;
   setTheme(theme: Record<string, any>): void;
   selectNode(nodeId: string): void;
   activateNode(nodeId: string): void;

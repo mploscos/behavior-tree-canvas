@@ -1,6 +1,6 @@
 import { Container, Graphics, Rectangle, Text } from "pixi.js";
 import { drawExecutionPort, drawNodeBackground, drawPort } from "./drawing.js";
-import { portY } from "./geometry.js";
+import { nodePropertyHeight, nodePropertyRowHeight, nodeVisualHeight, portY } from "./geometry.js";
 import { DEFAULT_BEHAVIOR_TREE_THEME, normalizeCategory, normalizeStatus, toColor } from "./theme.js";
 
 /**
@@ -22,6 +22,8 @@ import { DEFAULT_BEHAVIOR_TREE_THEME, normalizeCategory, normalizeStatus, toColo
  *   selectedNodeIds?:Set<string>,
  *   theme?:Record<string, any>,
  *   readonly:boolean,
+ *   compact?:boolean,
+ *   properties?:import("./core.js").BehaviorTreeNodeProperty[],
  *   nodeWidth:number,
  *   nodeHeight:number,
  *   canHaveChildren:boolean,
@@ -48,7 +50,11 @@ export function createNodeView(options) {
     const category = normalizeCategory(node.category || type.category);
     const status = normalizeStatus(node.status);
     const accent = toColor(type.color, theme.categoryColor[category]);
-    const height = nodeVisualHeight(nodeHeight, ports);
+    const properties = options.properties || [];
+    const height = nodeVisualHeight(nodeHeight, ports, options.compact ? 0 : properties.length);
+    const propertyHeight = options.compact ? 0 : nodePropertyHeight(properties.length);
+    const headerHeight = height - propertyHeight;
+    const headerCenter = -propertyHeight / 2;
     const selected = options.selectedNodeIds?.has(node.id) || node.id === selectedNodeId;
 
     if (reference) {
@@ -109,16 +115,17 @@ export function createNodeView(options) {
         }
     });
     typeLabel.anchor.set(0.5, 0.5);
-    typeLabel.visible = !repeatedSubtitle;
+    const showSubtitle = !options.compact && !repeatedSubtitle;
+    typeLabel.visible = showSubtitle;
     typeLabel.alpha = viewTheme.typeLabel.alpha;
     typeLabel.resolution = viewTheme.textResolution;
-    const contentHeight = label.height + (repeatedSubtitle ? 0 : typeLabel.height + 4);
-    const textScale = Math.min(1, (height - 12) / contentHeight);
+    const contentHeight = label.height + (showSubtitle ? typeLabel.height + 4 : 0);
+    const textScale = Math.min(1, (headerHeight - 12) / contentHeight);
     label.scale.set(textScale);
     typeLabel.scale.set(textScale);
-    if (repeatedSubtitle) label.y = 0;
+    if (!showSubtitle) label.y = headerCenter;
     else {
-        const centerY = (viewTheme.label.y + viewTheme.typeLabel.y) / 2;
+        const centerY = headerCenter + (viewTheme.label.y + viewTheme.typeLabel.y) / 2;
         label.y = centerY - (typeLabel.height + 4) / 2;
         typeLabel.y = centerY + (label.height + 4) / 2;
     }
@@ -126,7 +133,7 @@ export function createNodeView(options) {
         label.x = canOpen ? -6 : 10;
         typeLabel.x = 10;
         const symbol = new Graphics();
-        symbol.position.set(-(nodeWidth / 2) + 30, 0);
+        symbol.position.set(-(nodeWidth / 2) + 30, headerCenter);
         symbol.roundRect(-2, -8, 11, 12, 2);
         symbol.stroke({ width: 1.5, color: accent });
         symbol.roundRect(-8, -3, 11, 12, 2);
@@ -147,9 +154,10 @@ export function createNodeView(options) {
     const executionViews = new Map();
 
     view.addChild(label, typeLabel);
+    if (propertyHeight) addNodeProperties(view, properties, nodeWidth, height, propertyHeight, viewTheme);
     if (canOpen && options.onOpenReference) {
         addNodeBadge(view, {
-            text: "Open", x: nodeWidth / 2 - 9, y: -7, anchorX: 1,
+            text: "Open", x: nodeWidth / 2 - 9, y: headerCenter - 7, anchorX: 1,
             fill: toColor(viewTheme.portLabel.background, 0), stroke: accent,
             textFill: toColor(viewTheme.portLabel.fill, 0), alpha: 1, onTap: options.onOpenReference
         }, theme);
@@ -215,11 +223,59 @@ export function createNodeView(options) {
     return { view, height, portAnchors, portViews, portLabelViews, executionAnchors, executionViews, reorderGrip };
 }
 
-/** @param {number} nodeHeight
- * @param {{inputs:NormalizedBehaviorTreePort[], outputs:NormalizedBehaviorTreePort[]}|undefined} ports */
-export function nodeVisualHeight(nodeHeight, ports) {
-    const count = Math.max(ports?.inputs.length || 0, ports?.outputs.length || 0);
-    return Math.max(nodeHeight, 34 + (count * 16));
+/**
+ * @param {Container} view
+ * @param {import("./core.js").BehaviorTreeNodeProperty[]} properties
+ * @param {number} width
+ * @param {number} height
+ * @param {number} propertyHeight
+ * @param {Record<string, any>} theme
+ */
+function addNodeProperties(view, properties, width, height, propertyHeight, theme) {
+    const inset = 13;
+    const availableWidth = width - 2 * inset;
+    const top = height / 2 - propertyHeight;
+    const content = new Container({label: "node-properties", eventMode: "none"});
+    const line = new Graphics();
+    line.moveTo(-width / 2 + inset, top);
+    line.lineTo(width / 2 - inset, top);
+    line.stroke({width: 1, color: toColor(theme.portLabel.stroke, 0), alpha: 0.8});
+    content.addChild(line);
+    for (const [index, property] of properties.entries()) {
+        const y = top + 8 + (index + 0.5) * nodePropertyRowHeight;
+        const label = new Text({text: property.label, style: {
+            fontFamily: theme.fontFamily, fontSize: theme.portLabel.fontSize,
+            fill: toColor(theme.typeLabel.fill, 0)
+        }, resolution: theme.textResolution});
+        const value = new Text({text: property.value, style: {
+            fontFamily: theme.fontFamily, fontSize: theme.portLabel.fontSize,
+            fill: toColor(theme.label.fill, 0), fontWeight: theme.portLabel.fontWeight
+        }, resolution: theme.textResolution});
+        label.anchor.set(0, 0.5);
+        value.anchor.set(1, 0.5);
+        label.position.set(-width / 2 + inset, y);
+        value.position.set(width / 2 - inset, y);
+        fitPropertyText(label, availableWidth * 0.46 - 3);
+        fitPropertyText(value, availableWidth * 0.54 - 3);
+        content.addChild(label, value);
+    }
+    view.addChild(content);
+}
+
+/** @param {Text} text @param {number} width */
+function fitPropertyText(text, width) {
+    text.text = text.text.replace(/\s+/g, " ");
+    if (text.width <= width) return;
+    const characters = Array.from(text.text);
+    let low = 0;
+    let high = characters.length;
+    while (low < high) {
+        const middle = Math.ceil((low + high) / 2);
+        text.text = characters.slice(0, middle).join("") + "…";
+        if (text.width <= width) low = middle;
+        else high = middle - 1;
+    }
+    text.text = characters.slice(0, low).join("") + "…";
 }
 
 /**

@@ -7,6 +7,13 @@ import { toColor } from "./theme.js";
 const height = 18;
 const compactWidth = 19;
 const padding = 3;
+const terminalGap = 13;
+
+// References live in screen coordinates. Reserve room for their compact marker.
+export const portReferenceFitPadding = {
+    x: terminalGap + compactWidth + padding,
+    y: height / 2 + padding
+};
 
 /**
  * A presentation-only link from a real port to its external label.
@@ -87,11 +94,11 @@ export function createPortReference(label, read, theme, onTap) {
 
     return {
         displayObjects: [line, terminal, tooltip, name],
-        /** @param {Point} pin @param {Box} body @param {Box[]} obstacles @param {Box} screen @param {number} zoom */
-        place(pin, body, obstacles, screen, zoom) {
+        /** @param {Point} pin @param {Box} body @param {Box[]} obstacles @param {Box} screen @param {number} zoom @param {boolean} compact */
+        place(pin, body, obstacles, screen, zoom, compact = false) {
             screenBounds = screen;
             const side = read ? -1 : 1;
-            const widths = zoom >= 0.75 ? [fullWidth, compactWidth] : [compactWidth];
+            const widths = !compact && zoom >= 0.75 ? [fullWidth, compactWidth] : [compactWidth];
             const placement = findPlacement(pin, body, obstacles, screen, side, widths);
             terminal.visible = Boolean(placement);
             line.clear();
@@ -147,7 +154,7 @@ function findPlacement(pin, body, obstacles, screen, side, widths) {
 
     for (const y of lanes) {
         for (const width of widths) {
-            const near = pin.x + side * 13;
+            const near = pin.x + side * terminalGap;
             // Keep the terminal on the port side when possible. A spare lane
             // above or below the node also lets it fit near a viewport boundary.
             for (const terminalSide of y === pin.y ? [side] : [side, -side]) {

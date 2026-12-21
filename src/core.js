@@ -4,12 +4,15 @@
  * @typedef {'idle'|'running'|'success'|'failure'|'skipped'|'halted'|'disabled'|'unknown'} BehaviorTreeNodeStatus
  * @typedef {'input'|'output'} BehaviorTreePortDirection
  * @typedef {{x:number, y:number}} BehaviorTreePoint
+ * @typedef {{label:string,value:string}} BehaviorTreeNodeProperty
  * @typedef {{
  *   id:string,
  *   label?:string,
  *   name?:string,
  *   direction?:BehaviorTreePortDirection|string,
  *   dataType?:string,
+ *   dataTypeLabel?:string,
+ *   unit?:string,
  *   type?:string,
  *   required?:boolean,
  *   multiple?:boolean,
@@ -77,7 +80,8 @@
  *   fullId:string,
  *   nodeId:string,
  *   direction:BehaviorTreePortDirection,
- *   dataType:string
+ *   dataType:string,
+ *   dataTypeLabel:string
  * }} NormalizedBehaviorTreePort
  * @typedef {{kind:'child', fromNodeId:string, toNodeId:string, slot?:number, id?:string}} NormalizedBehaviorTreeChildEdge
  * @typedef {{kind:'data', fromNodeId:string, fromPortId:string, toNodeId:string, toPortId:string, id?:string}} NormalizedBehaviorTreeDataEdge
@@ -103,7 +107,8 @@
  *   preservePositions?:boolean,
  *   preferExistingPositions?:boolean,
  *   center?:boolean,
- *   existingPositions?:Map<string, BehaviorTreePoint>
+ *   existingPositions?:Map<string, BehaviorTreePoint>,
+ *   nodeProperties?:Map<string, BehaviorTreeNodeProperty[]>
  * }} BehaviorTreeLayoutOptions
  * @typedef {'error'|'warning'} BehaviorTreeDiagnosticSeverity
  * @typedef {{
@@ -760,14 +765,17 @@ function mergePorts(nodeId, direction, typePorts, nodePorts) {
     for (const port of [...typePorts, ...nodePorts]) {
         const id = String(port.id || port.name || "");
         if (!id) continue;
+        const previous = byId.get(id);
+        const declaredType = port.dataType ?? port.type;
         byId.set(id, {
-            ...byId.get(id),
+            ...previous,
             ...port,
             id,
             fullId: `${nodeId}:${id}`,
             nodeId,
             direction,
-            dataType: normalizeDataType(port.dataType ?? port.type)
+            dataType: normalizeDataType(declaredType ?? previous?.dataType),
+            dataTypeLabel: String(port.dataTypeLabel ?? declaredType ?? previous?.dataTypeLabel ?? "any")
         });
     }
     return [...byId.values()];
@@ -824,7 +832,8 @@ function normalizePalettePort(port, direction) {
         fullId: "",
         nodeId: "",
         direction,
-        dataType: normalizeDataType(port.dataType ?? port.type)
+        dataType: normalizeDataType(port.dataType ?? port.type),
+        dataTypeLabel: String(port.dataTypeLabel ?? port.dataType ?? port.type ?? "any")
     });
 }
 
